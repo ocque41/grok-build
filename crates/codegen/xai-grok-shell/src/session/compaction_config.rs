@@ -113,6 +113,21 @@ impl ContextPolicy {
         }
     }
 
+    /// Reserve room for a useful response and transport overhead without
+    /// making small verified windows permanently overflow. Large contexts keep
+    /// the existing 8K + 8K policy; small contexts scale the reserves down.
+    pub fn hard_guard_reserves(&self, effective_window_tokens: u64) -> (u64, u64) {
+        let output_reserve = self
+            .minimum_output_reserve_tokens
+            .min(effective_window_tokens / 4)
+            .max(1);
+        let safety_margin = self
+            .hard_safety_margin_tokens
+            .min(effective_window_tokens / 8)
+            .max(1);
+        (output_reserve, safety_margin)
+    }
+
     pub fn pressure(
         &self,
         kind: ContextSessionKind,
@@ -124,9 +139,10 @@ impl ContextPolicy {
         let effective_window_tokens = band
             .effective_window_tokens(verified_native_window_tokens, gateway_or_session_cap_tokens);
         let soft_trigger_tokens = band.soft_trigger_tokens(effective_window_tokens);
+        let (output_reserve, safety_margin) = self.hard_guard_reserves(effective_window_tokens);
         let hard_guard = rendered_input_tokens
-            .saturating_add(self.minimum_output_reserve_tokens)
-            .saturating_add(self.hard_safety_margin_tokens)
+            .saturating_add(output_reserve)
+            .saturating_add(safety_margin)
             >= effective_window_tokens;
         ContextPressure {
             rendered_input_tokens,
@@ -318,6 +334,22 @@ mod context_policy_tests {
         let at = policy.pressure(ContextSessionKind::Subagent, 111_616, 128_000, None);
         assert!(!below.hard_guard);
         assert!(at.hard_guard);
+    }
+
+    #[test]
+    fn small_native_window_is_usable_and_still_has_a_hard_guard() {
+        let policy = ContextPolicy::default();
+        assert_eq!(policy.hard_guard_reserves(4_096), (1_024, 512));
+
+        let empty = policy.pressure(ContextSessionKind::Main, 0, 4_096, None);
+        let small = policy.pressure(ContextSessionKind::Main, 1_024, 4_096, None);
+        let below_guard = policy.pressure(ContextSessionKind::Main, 2_559, 4_096, None);
+        let at_guard = policy.pressure(ContextSessionKind::Main, 2_560, 4_096, None);
+
+        assert!(!empty.hard_guard);
+        assert!(!small.hard_guard);
+        assert!(!below_guard.hard_guard);
+        assert!(at_guard.hard_guard);
     }
 
     #[test]

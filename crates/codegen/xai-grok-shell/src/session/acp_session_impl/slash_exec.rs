@@ -1,4 +1,113 @@
 use super::*;
+use anyhow::Context as _;
+
+fn connect_model_counts(account: &crate::accounts::storage::AccountEntry) -> (usize, usize) {
+    (
+        account.discovered_models.len(),
+        account.usable_model_count(),
+    )
+}
+
+fn format_connect_account_line(
+    account: &crate::accounts::storage::AccountEntry,
+    index: Option<usize>,
+) -> String {
+    let (discovered, usable) = connect_model_counts(account);
+    let position = index
+        .map(|index| format!("{}. ", index + 1))
+        .unwrap_or_default();
+    let state = if account.enabled {
+        "✓ enabled"
+    } else {
+        "○ disabled"
+    };
+    let warning = if account.enabled && usable == 0 {
+        " — WARNING: enabled but has 0 usable routes"
+    } else {
+        ""
+    };
+    format!(
+        "  {position}{} ({}) — {state} — {discovered} discovered, {usable} usable route(s){warning}",
+        account.name,
+        account.provider.as_str(),
+    )
+}
+
+fn format_connect_list(manager: &crate::accounts::AccountManager) -> String {
+    if !manager.has_accounts() {
+        return concat!(
+            "No accounts configured.\n\n",
+            "Run `/connect add <name> <provider> <key>` to validate credentials and discover models.\n",
+            "For providers without `/models`, use `/connect add <name> <provider> <key> [base-url] <model-a,model-b>`."
+        )
+        .to_owned();
+    }
+
+    let snapshot = manager.snapshot();
+    let mut lines = vec![format!(
+        "Connected accounts ({}/{} enabled) · schema v{} · generation {}",
+        manager.enabled_count(),
+        manager.total_count(),
+        snapshot.version,
+        snapshot.generation,
+    )];
+    for (index, account) in manager.accounts().iter().enumerate() {
+        lines.push(format_connect_account_line(account, Some(index)));
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "Fallback chain ({} configured):",
+        snapshot.fallback_chain.len()
+    ));
+    let fallback_routes = manager.fallback_routes();
+    if fallback_routes.is_empty() {
+        lines.push("  (no usable fallback routes configured)".to_owned());
+    } else {
+        for (index, route) in fallback_routes.iter().enumerate() {
+            lines.push(format!("  {}. {}", index + 1, route.display_name()));
+        }
+    }
+    lines.push(String::new());
+    lines.push(
+        "Use `/connect refresh <name>` to validate and refresh discovery, `/connect models <name> <model-a,model-b>` to set explicit routes, or `/connect fallback ...` to manage failover."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
+fn format_connect_model_result(
+    action: &str,
+    account: &crate::accounts::storage::AccountEntry,
+) -> String {
+    let (discovered, usable) = connect_model_counts(account);
+    let warning = if account.enabled && usable == 0 {
+        " WARNING: the account is enabled but has 0 usable routes. Set explicit models with `/connect models <name> <model-a,model-b>`."
+    } else {
+        ""
+    };
+    format!(
+        "{action} '{}': {discovered} discovered model(s), {usable} usable route(s).{warning}",
+        account.name
+    )
+}
+
+async fn prepare_connect_account(
+    mut account: crate::accounts::storage::AccountEntry,
+) -> anyhow::Result<crate::accounts::storage::AccountEntry> {
+    if !account.model_allowlist.is_empty() {
+        return Ok(account);
+    }
+    let models = crate::accounts::providers::discover_models(&account).await?;
+    if models.is_empty() {
+        anyhow::bail!(
+            "provider validation succeeded but returned 0 models; refusing to create a zero-route account. \
+             If this provider has no `/models` endpoint, add it again with an explicit model list"
+        );
+    }
+    account.discovered_models = models;
+    account.models_refreshed_at = Some(chrono::Utc::now().to_rfc3339());
+    Ok(account)
+}
 
 impl SessionActor {
     /// Execute a built-in slash command (e.g. `/compact`, `/yolo`).
@@ -12,7 +121,14 @@ impl SessionActor {
         });
         match action {
             BuiltinAction::Compact { user_context } => {
-                self.run_compact(user_context).await?;
+                if let Err(error) = self.run_compact(user_context).await {
+                    if Self::is_auth_compact_error(&error) {
+                        return Err(self.surface_compact_auth_failure(error).await);
+                    }
+                    return Err(
+                        acp::Error::internal_error().data(Self::safe_auto_compact_error(&error))
+                    );
+                }
                 ok_end_turn(0, None)
             }
             BuiltinAction::ReloadPrompts => {
@@ -1068,10 +1184,10 @@ impl SessionActor {
             }
             BuiltinAction::ConnectBrowse => {
                 let text = match crate::accounts::AccountManager::load() {
-                    Ok(manager) => manager.format_list(),
+                    Ok(manager) => format_connect_list(&manager),
                     Err(e) => format!("Failed to load accounts: {e}"),
                 };
-                self.send_slash_command_output(&text).await;
+                self.send_host_turn_slash_command_output(&text).await;
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectAdd {
@@ -1082,108 +1198,130 @@ impl SessionActor {
                 models,
             } => {
                 if name.is_empty() || provider.is_empty() || api_key.is_empty() {
-                    self.send_slash_command_output(
+                    self.send_host_turn_slash_command_output(
                         "Usage: /connect add <name> <provider> <key> [base-url] [model-a,model-b]\n\n\
                          Providers: opencode_zen, opencode_go, openai, anthropic, ollama\n\
-                         Example: /connect add zen-a zen sk-ISEsbS...",
+                         With no model list, Bandicot validates the credentials and discovers models before saving.\n\
+                         For a provider without `/models`, supply an explicit comma-separated model list.",
                     )
                     .await;
                     return ok_end_turn(0, None);
                 }
                 let provider_type = crate::accounts::storage::ProviderId::parse(&provider);
-                match crate::accounts::AccountManager::load().and_then(|mut manager| {
-                    let entry =
-                        manager.add(name.clone(), provider_type, api_key, base_url, None)?;
-                    if !models.is_empty() {
-                        manager.update_models(&entry.id, None, Some(models))?;
+                let duplicate = match crate::accounts::AccountManager::load() {
+                    Ok(manager) => manager
+                        .accounts()
+                        .iter()
+                        .any(|account| account.name.eq_ignore_ascii_case(&name)),
+                    Err(error) => {
+                        self.send_host_turn_slash_command_output(&format!(
+                            "Error loading accounts; account was not saved: {error}"
+                        ))
+                        .await;
+                        return ok_end_turn(0, None);
                     }
-                    Ok(entry)
-                }) {
+                };
+                if duplicate {
+                    self.send_host_turn_slash_command_output(&format!(
+                        "Error: account '{name}' already exists"
+                    ))
+                    .await;
+                    return ok_end_turn(0, None);
+                }
+                let candidate = crate::accounts::storage::new_account_entry(
+                    name,
+                    provider_type,
+                    api_key,
+                    base_url,
+                    models,
+                );
+                let result = match prepare_connect_account(candidate).await {
+                    Ok(account) => crate::accounts::storage::insert_account(account),
+                    Err(error) => Err(error.context("account was not saved")),
+                };
+                match result {
                     Ok(entry) => {
-                        let msg = format!(
-                            "Account '{}' added ({})",
-                            entry.name,
-                            entry.provider.as_str(),
-                        );
-                        self.send_slash_command_output(&msg).await;
+                        let msg = format_connect_model_result("Account added", &entry);
+                        self.send_host_turn_slash_command_output(&msg).await;
                     }
                     Err(e) => {
-                        self.send_slash_command_output(&format!("Error: {e}")).await;
+                        self.send_host_turn_slash_command_output(&format!("Error: {e}"))
+                            .await;
                     }
                 }
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectRemove { name } => {
                 if name.is_empty() {
-                    self.send_slash_command_output("Usage: /connect remove <name>")
+                    self.send_host_turn_slash_command_output("Usage: /connect remove <name>")
                         .await;
                     return ok_end_turn(0, None);
                 }
-                match crate::accounts::AccountManager::load().and_then(|mut m| m.remove(&name)) {
-                    Ok(entry) => {
-                        let msg = format!("Account '{}' removed", entry.name);
-                        self.send_slash_command_output(&msg).await;
+                match crate::accounts::storage::remove_account_with_stats(&name) {
+                    Ok(removed) => {
+                        let msg = format!(
+                            "Account '{}' removed. {} fallback route(s) pruned.",
+                            removed.account.name, removed.fallback_routes_pruned
+                        );
+                        self.send_host_turn_slash_command_output(&msg).await;
                     }
                     Err(e) => {
-                        self.send_slash_command_output(&format!("Error: {e}")).await;
+                        self.send_host_turn_slash_command_output(&format!("Error: {e}"))
+                            .await;
                     }
                 }
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectList => {
                 let text = match crate::accounts::AccountManager::load() {
-                    Ok(manager) => manager.format_list(),
+                    Ok(manager) => format_connect_list(&manager),
                     Err(e) => format!("Failed to load accounts: {e}"),
                 };
-                self.send_slash_command_output(&text).await;
+                self.send_host_turn_slash_command_output(&text).await;
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectEnable { name } => {
                 if name.is_empty() {
-                    self.send_slash_command_output("Usage: /connect enable <name>")
+                    self.send_host_turn_slash_command_output("Usage: /connect enable <name>")
                         .await;
                     return ok_end_turn(0, None);
                 }
                 match crate::accounts::AccountManager::load().and_then(|mut m| m.enable(&name)) {
                     Ok(entry) => {
-                        let msg = format!(
-                            "Account '{}' enabled ({})",
-                            entry.name,
-                            entry.provider.as_str(),
-                        );
-                        self.send_slash_command_output(&msg).await;
+                        let msg = format_connect_model_result("Account enabled", &entry);
+                        self.send_host_turn_slash_command_output(&msg).await;
                     }
                     Err(e) => {
-                        self.send_slash_command_output(&format!("Error: {e}")).await;
+                        self.send_host_turn_slash_command_output(&format!("Error: {e}"))
+                            .await;
                     }
                 }
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectDisable { name } => {
                 if name.is_empty() {
-                    self.send_slash_command_output("Usage: /connect disable <name>")
+                    self.send_host_turn_slash_command_output("Usage: /connect disable <name>")
                         .await;
                     return ok_end_turn(0, None);
                 }
                 match crate::accounts::AccountManager::load().and_then(|mut m| m.disable(&name)) {
                     Ok(entry) => {
-                        let msg = format!(
-                            "Account '{}' disabled ({})",
-                            entry.name,
-                            entry.provider.as_str(),
-                        );
-                        self.send_slash_command_output(&msg).await;
+                        let msg = format_connect_model_result("Account disabled", &entry);
+                        self.send_host_turn_slash_command_output(&msg).await;
                     }
                     Err(e) => {
-                        self.send_slash_command_output(&format!("Error: {e}")).await;
+                        self.send_host_turn_slash_command_output(&format!("Error: {e}"))
+                            .await;
                     }
                 }
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectOrder { name, position } => {
                 if name.is_empty() {
-                    self.send_slash_command_output("Usage: /connect order <name> <position>")
-                        .await;
+                    self.send_host_turn_slash_command_output(
+                        "Usage: /connect order <name> <position>",
+                    )
+                    .await;
                     return ok_end_turn(0, None);
                 }
                 match crate::accounts::AccountManager::load()
@@ -1191,10 +1329,11 @@ impl SessionActor {
                 {
                     Ok(()) => {
                         let msg = format!("Account '{}' moved to position {}", name, position);
-                        self.send_slash_command_output(&msg).await;
+                        self.send_host_turn_slash_command_output(&msg).await;
                     }
                     Err(e) => {
-                        self.send_slash_command_output(&format!("Error: {e}")).await;
+                        self.send_host_turn_slash_command_output(&format!("Error: {e}"))
+                            .await;
                     }
                 }
                 ok_end_turn(0, None)
@@ -1204,18 +1343,8 @@ impl SessionActor {
                     Ok(manager) => {
                         let mut lines = vec!["Account status:".to_string(), String::new()];
                         if manager.has_accounts() {
-                            for account in manager.accounts() {
-                                let status = if account.enabled {
-                                    "✓ enabled"
-                                } else {
-                                    "○ disabled"
-                                };
-                                lines.push(format!(
-                                    "  {} ({}) - {}",
-                                    account.name,
-                                    account.provider.as_str(),
-                                    status,
-                                ));
+                            for (index, account) in manager.accounts().iter().enumerate() {
+                                lines.push(format_connect_account_line(account, Some(index)));
                             }
                         } else {
                             lines.push("  No accounts configured.".to_owned());
@@ -1247,7 +1376,7 @@ impl SessionActor {
                     }
                     Err(e) => format!("Failed to load accounts: {e}"),
                 };
-                self.send_slash_command_output(&text).await;
+                self.send_host_turn_slash_command_output(&text).await;
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectRefreshModels { name } => {
@@ -1261,15 +1390,14 @@ impl SessionActor {
                     Ok(account) => {
                         match crate::accounts::providers::discover_models(&account).await {
                             Ok(models) => {
-                                let count = models.len();
                                 match crate::accounts::AccountManager::load().and_then(
                                     |mut manager| {
                                         manager.update_models(&account.id, Some(models), None)
                                     },
                                 ) {
-                                    Ok(_) => format!(
-                                        "Refreshed {count} model(s) for '{}'. Open `/models` to browse exact routes.",
-                                        account.name
+                                    Ok(updated) => format_connect_model_result(
+                                        "Model catalog refreshed",
+                                        &updated,
                                     ),
                                     Err(error) => format!("Error saving model catalog: {error}"),
                                 }
@@ -1279,7 +1407,7 @@ impl SessionActor {
                     }
                     Err(error) => format!("Error: {error}"),
                 };
-                self.send_slash_command_output(&text).await;
+                self.send_host_turn_slash_command_output(&text).await;
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectSetModels { name, models } => {
@@ -1291,13 +1419,10 @@ impl SessionActor {
                     manager.update_models(&account_id, None, Some(models.clone()))
                 });
                 let text = match result {
-                    Ok(_) if models.is_empty() => {
-                        format!("Account '{name}' now exposes every discovered model.")
-                    }
-                    Ok(_) => format!("Account '{name}' model allowlist: {}", models.join(", ")),
+                    Ok(updated) => format_connect_model_result("Model routes updated", &updated),
                     Err(error) => format!("Error: {error}"),
                 };
-                self.send_slash_command_output(&text).await;
+                self.send_host_turn_slash_command_output(&text).await;
                 ok_end_turn(0, None)
             }
             BuiltinAction::ConnectFallback {
@@ -1347,13 +1472,13 @@ impl SessionActor {
                 });
                 let text = match result {
                     Ok(()) => crate::accounts::AccountManager::load()
-                        .map(|manager| manager.format_list())
+                        .map(|manager| format_connect_list(&manager))
                         .unwrap_or_else(|error| {
                             format!("Fallback updated, but reload failed: {error}")
                         }),
                     Err(error) => format!("Error: {error}"),
                 };
-                self.send_slash_command_output(&text).await;
+                self.send_host_turn_slash_command_output(&text).await;
                 ok_end_turn(0, None)
             }
             BuiltinAction::ModelsBrowse => {
@@ -1693,4 +1818,68 @@ pub(crate) fn format_fast_status(
         "Fast service tier status:\nRequested: {:?}\nEffective wire value: {wire}\nSupport: {support}\nSource: {:?}{reason}",
         resolved.requested, resolved.source
     )
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+
+    fn account(models: Vec<&str>) -> crate::accounts::storage::AccountEntry {
+        crate::accounts::storage::new_account_entry(
+            "custom-a".into(),
+            crate::accounts::storage::ProviderId::parse("custom"),
+            "private-value".into(),
+            Some("https://example.test/v1".into()),
+            models.into_iter().map(str::to_owned).collect(),
+        )
+    }
+
+    #[test]
+    fn enabled_zero_route_account_is_an_explicit_warning() {
+        let line = format_connect_account_line(&account(vec![]), None);
+        assert!(line.contains("0 discovered, 0 usable route(s)"));
+        assert!(line.contains("WARNING: enabled but has 0 usable routes"));
+    }
+
+    #[tokio::test]
+    async fn explicit_models_skip_remote_discovery() {
+        let prepared = prepare_connect_account(account(vec!["model-a", "model-b"]))
+            .await
+            .unwrap();
+        assert_eq!(prepared.discovered_models.len(), 0);
+        assert_eq!(prepared.usable_model_count(), 2);
+        let output = format_connect_model_result("Account added", &prepared);
+        assert!(!output.contains("private-value"));
+    }
+
+    #[tokio::test]
+    async fn empty_remote_catalog_rejects_new_account() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = r#"{"data":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let candidate = crate::accounts::storage::new_account_entry(
+            "custom-a".into(),
+            crate::accounts::storage::ProviderId::parse("custom"),
+            "private-value".into(),
+            Some(format!("http://{address}/v1")),
+            vec![],
+        );
+
+        let error = prepare_connect_account(candidate).await.unwrap_err();
+        server.await.unwrap();
+        assert!(error.to_string().contains("returned 0 models"));
+        assert!(error.to_string().contains("refusing to create"));
+    }
 }

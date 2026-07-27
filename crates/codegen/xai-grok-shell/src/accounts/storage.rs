@@ -164,6 +164,21 @@ pub struct AccountEntry {
     pub cost_tier: Option<String>,
 }
 
+impl AccountEntry {
+    /// Number of model routes this account can currently expose.
+    ///
+    /// An explicit allowlist is authoritative so custom providers without a
+    /// `/models` endpoint can still be configured. Otherwise the last
+    /// authenticated discovery result supplies the routes.
+    pub fn usable_model_count(&self) -> usize {
+        if self.model_allowlist.is_empty() {
+            self.discovered_models.len()
+        } else {
+            self.model_allowlist.len()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FallbackRoute {
     pub account_id: String,
@@ -492,51 +507,101 @@ pub fn add_account(
     base_url: Option<String>,
     catalog: Option<String>,
 ) -> Result<AccountEntry> {
-    mutate_accounts(|file| {
-        if file
-            .accounts
-            .iter()
-            .any(|a| a.name.eq_ignore_ascii_case(&name))
-        {
-            bail!("account '{name}' already exists");
-        }
-        let auth =
-            if provider.as_str() == ProviderId::OLLAMA || provider.as_str() == ProviderId::APPLE {
-                AccountAuth::None
-            } else if provider.as_str() == ProviderId::OPENAI_CODEX_PLAN {
-                AccountAuth::ExternalProxy {
-                    client_token: api_key,
-                }
-            } else {
-                AccountAuth::ApiKey { secret: api_key }
-            };
-        let entry = AccountEntry {
-            id: uuid::Uuid::now_v7().to_string(),
-            name: name.clone(),
-            provider,
-            auth,
-            enabled: true,
-            base_url,
-            model_allowlist: catalog.into_iter().collect(),
-            discovered_models: Vec::new(),
-            models_refreshed_at: None,
-            created_at: Some(chrono::Utc::now().to_rfc3339()),
-            cost_tier: None,
-        };
-        file.accounts.push(entry.clone());
-        Ok(entry)
-    })
+    let entry = new_account_entry(
+        name,
+        provider,
+        api_key,
+        base_url,
+        catalog.into_iter().collect(),
+    );
+    insert_account(entry)
 }
 
-pub fn remove_account(name: &str) -> Result<AccountEntry> {
-    mutate_accounts(|file| {
+/// Build an account without writing it to disk.
+///
+/// `/connect add` uses this to validate credentials and discover models before
+/// the account becomes durable. Do not derive or log the returned value in a
+/// way that bypasses [`AccountAuth`]'s redacted `Debug` implementation.
+pub fn new_account_entry(
+    name: String,
+    provider: ProviderId,
+    api_key: String,
+    base_url: Option<String>,
+    mut model_allowlist: Vec<String>,
+) -> AccountEntry {
+    model_allowlist.retain(|model| !model.trim().is_empty());
+    model_allowlist.sort();
+    model_allowlist.dedup();
+    let auth = if provider.as_str() == ProviderId::OLLAMA || provider.as_str() == ProviderId::APPLE
+    {
+        AccountAuth::None
+    } else if provider.as_str() == ProviderId::OPENAI_CODEX_PLAN {
+        AccountAuth::ExternalProxy {
+            client_token: api_key,
+        }
+    } else {
+        AccountAuth::ApiKey { secret: api_key }
+    };
+    AccountEntry {
+        id: uuid::Uuid::now_v7().to_string(),
+        name,
+        provider,
+        auth,
+        enabled: true,
+        base_url,
+        model_allowlist,
+        discovered_models: Vec::new(),
+        models_refreshed_at: None,
+        created_at: Some(chrono::Utc::now().to_rfc3339()),
+        cost_tier: None,
+    }
+}
+
+/// Atomically insert a fully prepared account.
+///
+/// The duplicate-name check occurs under the same file lock as the write, so a
+/// validation race cannot overwrite or duplicate another account.
+pub fn insert_account(entry: AccountEntry) -> Result<AccountEntry> {
+    insert_account_at(&accounts_path(), entry)
+}
+
+fn insert_account_at(path: &Path, entry: AccountEntry) -> Result<AccountEntry> {
+    mutate_accounts_at(path, |file| insert_account_unlocked(file, entry))
+}
+
+fn insert_account_unlocked(file: &mut AccountsFile, entry: AccountEntry) -> Result<AccountEntry> {
+    if file
+        .accounts
+        .iter()
+        .any(|account| account.name.eq_ignore_ascii_case(&entry.name))
+    {
+        bail!("account '{}' already exists", entry.name);
+    }
+    file.accounts.push(entry.clone());
+    Ok(entry)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedAccount {
+    pub account: AccountEntry,
+    pub fallback_routes_pruned: usize,
+}
+
+pub fn remove_account_with_stats(name: &str) -> Result<RemovedAccount> {
+    remove_account_with_stats_at(&accounts_path(), name)
+}
+
+fn remove_account_with_stats_at(path: &Path, name: &str) -> Result<RemovedAccount> {
+    mutate_accounts_at(path, |file| {
         let index = file
             .accounts
             .iter()
-            .position(|a| a.name == name)
+            .position(|account| account.name == name)
             .with_context(|| format!("account '{name}' not found"))?;
         let removed = file.accounts.remove(index);
+        let fallback_routes_before = file.fallback_chain.len();
         file.fallback_chain.retain(|r| r.account_id != removed.id);
+        let fallback_routes_pruned = fallback_routes_before - file.fallback_chain.len();
         let prefix = format!("{}::", removed.id);
         file.model_preferences
             .favorites
@@ -544,8 +609,15 @@ pub fn remove_account(name: &str) -> Result<AccountEntry> {
         file.model_preferences
             .recents
             .retain(|r| !r.starts_with(&prefix));
-        Ok(removed)
+        Ok(RemovedAccount {
+            account: removed,
+            fallback_routes_pruned,
+        })
     })
+}
+
+pub fn remove_account(name: &str) -> Result<AccountEntry> {
+    Ok(remove_account_with_stats(name)?.account)
 }
 
 fn set_enabled(name: &str, enabled: bool) -> Result<AccountEntry> {
@@ -810,6 +882,73 @@ mod tests {
             target.exists(),
             "imported document must be written to GROK_HOME"
         );
+    }
+
+    #[test]
+    fn prepared_account_is_inserted_once_with_normalized_explicit_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let entry = new_account_entry(
+            "custom-a".into(),
+            ProviderId::parse("custom"),
+            "private-value".into(),
+            Some("https://example.test/v1".into()),
+            vec!["model-b".into(), "model-a".into(), "model-b".into()],
+        );
+        assert_eq!(entry.usable_model_count(), 2);
+        assert_eq!(entry.model_allowlist, ["model-a", "model-b"]);
+
+        insert_account_at(&path, entry).unwrap();
+        let duplicate = new_account_entry(
+            "CUSTOM-A".into(),
+            ProviderId::parse("custom"),
+            "another-private-value".into(),
+            Some("https://example.test/v1".into()),
+            vec!["model-c".into()],
+        );
+        assert!(insert_account_at(&path, duplicate).is_err());
+
+        let stored = read_accounts_file(&path).unwrap();
+        assert_eq!(stored.accounts.len(), 1);
+        assert_eq!(stored.generation, 1);
+        assert_eq!(stored.accounts[0].usable_model_count(), 2);
+    }
+
+    #[test]
+    fn removal_reports_fallback_routes_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let entry = new_account_entry(
+            "custom-a".into(),
+            ProviderId::parse("custom"),
+            "private-value".into(),
+            Some("https://example.test/v1".into()),
+            vec!["model-a".into(), "model-b".into()],
+        );
+        let account_id = entry.id.clone();
+        insert_account_at(&path, entry).unwrap();
+        mutate_accounts_at(&path, |file| {
+            file.fallback_chain = vec![
+                FallbackRoute {
+                    account_id: account_id.clone(),
+                    model_id: "model-a".into(),
+                    enabled: true,
+                },
+                FallbackRoute {
+                    account_id: account_id.clone(),
+                    model_id: "model-b".into(),
+                    enabled: true,
+                },
+            ];
+            Ok(())
+        })
+        .unwrap();
+
+        let removed = remove_account_with_stats_at(&path, "custom-a").unwrap();
+        assert_eq!(removed.fallback_routes_pruned, 2);
+        let stored = read_accounts_file(&path).unwrap();
+        assert!(stored.accounts.is_empty());
+        assert!(stored.fallback_chain.is_empty());
     }
 
     #[test]

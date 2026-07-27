@@ -50,6 +50,47 @@ pub(crate) enum BuiltinGate {
     Accounts,
 }
 
+fn looks_like_connect_base_url(value: &str) -> bool {
+    value.starts_with("http://")
+        || value.starts_with("https://")
+        || value.starts_with("localhost:")
+        || value.starts_with("127.0.0.1:")
+        || value.starts_with("[::1]:")
+}
+
+fn parse_connect_add_args(rest: &str) -> BuiltinAction {
+    let mut parts = rest.split_whitespace();
+    let name = parts.next().unwrap_or_default().to_owned();
+    let provider = parts.next().unwrap_or_default().to_owned();
+    let api_key = parts.next().unwrap_or_default().to_owned();
+    let trailing = parts.collect::<Vec<_>>();
+
+    // Current syntax is `[base-url] [model-a,model-b]`. The older help text
+    // advertised a single `[model]` in the fourth position, so retain that
+    // form when the lone value is not URL-shaped.
+    let (base_url, model_values): (Option<String>, &[&str]) = match trailing.as_slice() {
+        [] => (None, &[]),
+        [only] if looks_like_connect_base_url(only) => (Some((*only).to_owned()), &[]),
+        [only] => (None, std::slice::from_ref(only)),
+        [base_url, models @ ..] => (Some((*base_url).to_owned()), models),
+    };
+    let models = model_values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    BuiltinAction::ConnectAdd {
+        name,
+        provider,
+        api_key,
+        base_url,
+        models,
+    }
+}
+
 /// All built-in slash commands. Order here = display order in autocomplete.
 pub(super) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
@@ -359,7 +400,7 @@ pub(super) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         name: "connect",
         description: "Manage API accounts and provider fallback chain",
         argument_hint: Some(
-            "[list|add <name> <provider> <key> [base-url] [models]|remove <name>|enable <name>|disable <name>|order <name> <pos>|status]",
+            "[list|add <name> <provider> <key> [base-url] [model-a,model-b]|remove <name>|enable <name>|disable <name>|order <name> <pos>|status|refresh <name>|models <name> [model-a,model-b]|fallback <add|remove|up|down|clear> [route-id]]",
         ),
         aliases: &[],
         // Account management creates the first account, so it must never be
@@ -369,19 +410,10 @@ pub(super) const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
             let trimmed = args.trim();
             if trimmed.is_empty() {
                 BuiltinAction::ConnectBrowse
+            } else if trimmed == "add" {
+                parse_connect_add_args("")
             } else if let Some(rest) = trimmed.strip_prefix("add ") {
-                let mut parts = rest.split_whitespace();
-                BuiltinAction::ConnectAdd {
-                    name: parts.next().unwrap_or_default().to_owned(),
-                    provider: parts.next().unwrap_or_default().to_owned(),
-                    api_key: parts.next().unwrap_or_default().to_owned(),
-                    base_url: parts.next().map(str::to_owned),
-                    models: parts
-                        .flat_map(|value| value.split(','))
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                }
+                parse_connect_add_args(rest)
             } else if let Some(name) = trimmed.strip_prefix("remove ") {
                 BuiltinAction::ConnectRemove {
                     name: name.trim().to_string(),
@@ -1111,6 +1143,19 @@ pub(super) enum BuiltinAction {
 }
 
 impl BuiltinAction {
+    /// Text safe to retain for a display-only host turn.
+    ///
+    /// `/connect add` carries a credential in its third argument, and custom
+    /// endpoint URLs may also contain secrets. Never copy that raw command
+    /// into session history.
+    pub(crate) fn persisted_host_turn_echo(&self, original: &str) -> String {
+        if matches!(self, BuiltinAction::ConnectAdd { .. }) {
+            "/connect add <credentials redacted>".to_owned()
+        } else {
+            original.to_owned()
+        }
+    }
+
     pub(crate) fn command_name(&self) -> &'static str {
         match self {
             BuiltinAction::Compact { .. } => "compact",
@@ -1745,6 +1790,55 @@ mod tests {
             outcome,
             SlashCommandOutcome::Builtin(BuiltinAction::ConnectBrowse)
         ));
+    }
+
+    #[test]
+    fn connect_add_keeps_url_then_models_positional_syntax() {
+        let Some(BuiltinAction::ConnectAdd {
+            name,
+            provider,
+            base_url,
+            models,
+            ..
+        }) = resolve_builtin(
+            "connect",
+            "add custom custom_provider secret https://example.test/v1 model-b,model-a",
+        )
+        else {
+            panic!("expected connect add");
+        };
+        assert_eq!(name, "custom");
+        assert_eq!(provider, "custom_provider");
+        assert_eq!(base_url.as_deref(), Some("https://example.test/v1"));
+        assert_eq!(models, ["model-b", "model-a"]);
+    }
+
+    #[test]
+    fn connect_add_accepts_legacy_single_model_position() {
+        let Some(BuiltinAction::ConnectAdd {
+            base_url, models, ..
+        }) = resolve_builtin("connect", "add zen-a zen secret model-a")
+        else {
+            panic!("expected connect add");
+        };
+        assert_eq!(base_url, None);
+        assert_eq!(models, ["model-a"]);
+    }
+
+    #[test]
+    fn connect_help_advertises_catalog_and_fallback_operations() {
+        let hint = BUILTIN_COMMANDS
+            .iter()
+            .find(|command| command.name == "connect")
+            .and_then(|command| command.argument_hint)
+            .unwrap();
+        for operation in ["refresh <name>", "models <name>", "fallback <add"] {
+            assert!(
+                hint.contains(operation),
+                "connect help must advertise {operation}"
+            );
+        }
+        assert!(!hint.contains("[model]"));
     }
 
     #[test]

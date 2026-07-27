@@ -212,7 +212,14 @@ impl From<&SamplingError> for SamplingErrorInfo {
             }
             SamplingError::EventStreamError(_) => (SamplingErrorKind::Http, None, None, None),
             SamplingError::StreamError { .. } => (SamplingErrorKind::Api, None, None, None),
-            SamplingError::NativeTransport { .. } => (SamplingErrorKind::Api, None, None, None),
+            SamplingError::NativeTransport { .. } => {
+                let kind = if err.is_rate_limited() {
+                    SamplingErrorKind::RateLimited
+                } else {
+                    SamplingErrorKind::Api
+                };
+                (kind, None, None, None)
+            }
             SamplingError::IdleTimeout { .. } => (SamplingErrorKind::IdleTimeout, None, None, None),
             SamplingError::EmptyResponse { .. } => {
                 (SamplingErrorKind::EmptyResponse, None, None, None)
@@ -315,6 +322,19 @@ mod tests {
         assert_eq!(info.status_code, Some(429));
         assert_eq!(info.retry_after_secs, Some(15));
         assert!(info.is_retryable, "429 should be retryable");
+    }
+
+    #[test]
+    fn native_rate_limit_is_preserved_for_runtime_failover() {
+        let err = SamplingError::NativeTransport {
+            code: "rate_limited".into(),
+            message: "try later".into(),
+            retryable: true,
+        };
+        let info = SamplingErrorInfo::from(&err);
+        assert_eq!(info.kind, SamplingErrorKind::RateLimited);
+        assert_eq!(info.status_code, None);
+        assert!(info.is_retryable);
     }
 
     #[test]

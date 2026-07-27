@@ -208,13 +208,14 @@ impl SamplingError {
     }
 
     pub fn is_rate_limited(&self) -> bool {
-        matches!(
-            self,
+        match self {
             SamplingError::Api {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 ..
-            }
-        )
+            } => true,
+            SamplingError::NativeTransport { code, .. } => code == "rate_limited",
+            _ => false,
+        }
     }
 
     pub fn is_payload_too_large(&self) -> bool {
@@ -322,9 +323,17 @@ impl SamplingError {
     /// so retrying the same payload can't help. See [`is_context_length_error`].
     pub fn is_context_length_error(&self) -> bool {
         match self {
-            SamplingError::Api { message, .. }
-            | SamplingError::StreamError { message, .. }
-            | SamplingError::NativeTransport { message, .. } => is_context_length_error(message),
+            SamplingError::Api { message, .. } | SamplingError::StreamError { message, .. } => {
+                is_context_length_error(message)
+            }
+            SamplingError::NativeTransport { code, message, .. } => {
+                matches!(
+                    code.as_str(),
+                    "context_window_exceeded"
+                        | "model_context_window_exceeded"
+                        | "context_length_exceeded"
+                ) || is_context_length_error(message)
+            }
             _ => false,
         }
     }
@@ -458,6 +467,7 @@ pub fn is_context_length_error(message: &str) -> bool {
         || m.contains("prompt is too long")
         || m.contains("maximum prompt length")
         || m.contains("maximum context length")
+        || m.contains("context_window_exceeded")
         || m.contains("context_length_exceeded")
 }
 
@@ -560,6 +570,15 @@ mod tests {
                 message: "prompt is too long".into(),
             }
             .is_context_length_error()
+        );
+        assert!(
+            SamplingError::NativeTransport {
+                code: "context_window_exceeded".into(),
+                message: "request does not fit".into(),
+                retryable: false,
+            }
+            .is_context_length_error(),
+            "native helper error codes must reach the compaction input ladder"
         );
         assert!(!SamplingError::Auth("nope".into()).is_context_length_error());
     }
@@ -731,6 +750,17 @@ mod tests {
         assert!(err.is_retryable(), "429 should be retryable");
         assert!(!err.is_auth_error());
         assert!(!err.is_payload_too_large());
+    }
+
+    #[test]
+    fn native_rate_limit_code_is_detected() {
+        let err = SamplingError::NativeTransport {
+            code: "rate_limited".into(),
+            message: "try later".into(),
+            retryable: true,
+        };
+        assert!(err.is_rate_limited());
+        assert!(err.is_account_failover_candidate());
     }
 
     #[test]

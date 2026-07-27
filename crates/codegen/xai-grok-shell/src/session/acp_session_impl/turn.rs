@@ -386,7 +386,8 @@ impl SessionActor {
                         return ok_end_turn(0, None);
                     }
                     _ => {
-                        self.persist_host_turn_user_echo(&original_prompt_text, prompt_id);
+                        let persisted_echo = action.persisted_host_turn_echo(&original_prompt_text);
+                        self.persist_host_turn_user_echo(&persisted_echo, prompt_id);
                         return self.execute_builtin_slash_command(action).await;
                     }
                 }
@@ -1609,6 +1610,12 @@ impl SessionActor {
                 json_schema.clone(),
             )
             .await;
+        if matches!(
+            &result,
+            Err(error) if Self::is_hard_guard_compaction_failure(error)
+        ) {
+            return result;
+        }
         if matches!(result, Ok(TurnOutcome::MaxTurnsReached { .. })) {
             return result;
         }
@@ -1673,6 +1680,12 @@ impl SessionActor {
                     None,
                 )
                 .await;
+            if matches!(
+                &result,
+                Err(error) if Self::is_hard_guard_compaction_failure(error)
+            ) {
+                return result;
+            }
             if matches!(result, Ok(TurnOutcome::MaxTurnsReached { .. })) {
                 return result;
             }
@@ -2090,11 +2103,16 @@ impl SessionActor {
             }
             if self.tool_context.task_output_token_budget.is_none()
                 && let Some(trigger_info) = self.check_auto_compact_needed().await
-                && let Err(e) = self.run_compact_only(trigger_info).await
             {
-                tracing::error!(error = %e, "Pre-sampling auto-compaction failed");
-                if Self::is_auth_compact_error(&e) {
-                    return Err(self.surface_compact_auth_failure(e).await);
+                let hard_guard = self.hard_context_guard_active().await;
+                if let Err(e) = self.run_compact_only(trigger_info).await {
+                    tracing::error!(error = %e, "Pre-sampling auto-compaction failed");
+                    if Self::is_auth_compact_error(&e) {
+                        return Err(self.surface_compact_auth_failure(e).await);
+                    }
+                    if hard_guard {
+                        return Err(Self::hard_guard_compaction_failure(&e));
+                    }
                 }
             }
             let backend_search_active = self.backend_search_active();
@@ -2582,12 +2600,10 @@ impl SessionActor {
                 )
                 .await;
             let execute_tool_calls_result = self.execute_tool_calls(tool_call_responses).await;
-            if let Some(trigger_info) = self.check_compact_after_tool_batch().await
-                && let Err(error) = self.run_compact_only(trigger_info).await
-            {
-                tracing::error!(%error, "safe-boundary compaction failed after tool batch");
-            }
-            match execute_tool_calls_result {
+            // These outcomes do not issue another model request. Preserve the
+            // legitimate terminal result instead of allowing a compaction
+            // failure to override it.
+            match &execute_tool_calls_result {
                 Ok(ToolLoop::PermissionReject { tool_name, reason }) => {
                     return Ok(TurnOutcome::Cancelled {
                         category: Some(
@@ -2599,7 +2615,6 @@ impl SessionActor {
                         })),
                     });
                 }
-                Ok(ToolLoop::HookDenied { .. }) => {}
                 Ok(ToolLoop::Cancelled) => {
                     return Ok(TurnOutcome::Cancelled {
                         category: Some(
@@ -2608,6 +2623,37 @@ impl SessionActor {
                         context: None,
                     });
                 }
+                _ => {}
+            }
+            let followup_continues_without_turn_increment =
+                matches!(&execute_tool_calls_result, Ok(ToolLoop::FollowupMessage(_)));
+            if !followup_continues_without_turn_increment {
+                let next_turn = tool_turn_count + 1;
+                if let Some(limit) = self.max_turns
+                    && next_turn > limit
+                {
+                    tracing::info!(
+                        session_id = %self.session_info.id,
+                        tool_turn_count,
+                        limit,
+                        "max-turns limit reached, stopping"
+                    );
+                    return Ok(TurnOutcome::MaxTurnsReached { limit });
+                }
+            }
+            if let Some(trigger_info) = self.check_compact_after_tool_batch().await
+                && let Err(error) = self.run_compact_only(trigger_info).await
+            {
+                tracing::error!(%error, "safe-boundary compaction failed after tool batch");
+                if Self::is_auth_compact_error(&error) {
+                    return Err(self.surface_compact_auth_failure(error).await);
+                }
+                if self.hard_context_guard_active().await {
+                    return Err(Self::hard_guard_compaction_failure(&error));
+                }
+            }
+            match execute_tool_calls_result {
+                Ok(ToolLoop::HookDenied { .. }) => {}
                 Ok(ToolLoop::FollowupMessage(followup_message)) => {
                     self.add_followup_message_as_user_turn(&followup_message)
                         .await;
@@ -2616,17 +2662,6 @@ impl SessionActor {
                 _ => {}
             }
             let next_turn = tool_turn_count + 1;
-            if let Some(limit) = self.max_turns
-                && next_turn > limit
-            {
-                tracing::info!(
-                    session_id = %self.session_info.id,
-                    tool_turn_count,
-                    limit,
-                    "max-turns limit reached, stopping"
-                );
-                return Ok(TurnOutcome::MaxTurnsReached { limit });
-            }
             tool_turn_count = next_turn;
             if self.tool_context.task_output_token_budget.is_none()
                 && let Some(trigger_info) = self.check_preflight_overflow().await
@@ -2636,6 +2671,7 @@ impl SessionActor {
                     if Self::is_auth_compact_error(&e) {
                         return Err(self.surface_compact_auth_failure(e).await);
                     }
+                    return Err(Self::hard_guard_compaction_failure(&e));
                 }
                 continue;
             }

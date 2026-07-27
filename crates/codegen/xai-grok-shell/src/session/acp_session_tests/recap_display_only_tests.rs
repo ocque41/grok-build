@@ -633,10 +633,10 @@ fn over_budget_recap_serializes_to_well_formed_messages_request() {
     );
 }
 
-/// Recap wire shape: main-turn tools + `prompt_cache_key` = session id, so the
-/// request rides the parent turn's prefix cache instead of cold-prefilling.
+/// Recap wire shape stays tool-free while preserving the parent session's
+/// prompt-cache key.
 #[tokio::test(flavor = "current_thread")]
-async fn recap_request_rides_parent_prompt_cache() {
+async fn recap_request_is_tool_free_and_rides_parent_prompt_cache() {
     use xai_grok_test_support::MockInferenceServer;
 
     let local = tokio::task::LocalSet::new();
@@ -646,8 +646,8 @@ async fn recap_request_rides_parent_prompt_cache() {
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _prx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
-            // Register a real tool so the "recap sends the main turn's tools"
-            // assertion is non-vacuous.
+            // Register a real main-turn tool so the tool-free assertion is
+            // non-vacuous.
             *actor.agent.borrow_mut() = test_agent_with_goal_tool().await;
 
             let server = MockInferenceServer::start().await.unwrap();
@@ -676,12 +676,9 @@ async fn recap_request_rides_parent_prompt_cache() {
                 .find(|r| r.path.contains("responses"))
                 .expect("a responses request must be recorded");
 
-            let conv_id = recap_req
-                .header("x-grok-conv-id")
-                .expect("recap must send x-grok-conv-id");
             assert!(
-                conv_id.starts_with("recap-"),
-                "conv id keeps the recap-* label: {conv_id}"
+                recap_req.header("x-grok-conv-id").is_none(),
+                "xAI-only request headers must be stripped from a custom URL"
             );
 
             let body = recap_req.body.as_ref().expect("recap body must be JSON");
@@ -690,23 +687,20 @@ async fn recap_request_rides_parent_prompt_cache() {
                 Some(actor.session_info.id.to_string().as_str()),
                 "prompt_cache_key must be the parent session id for sticky routing"
             );
-            let main_turn_specs =
-                actor.turn_base_tool_specs(&actor.prepare_tool_definitions().await);
-            assert!(!main_turn_specs.is_empty(), "test env must expose tools");
-            let tools = body["tools"].as_array().expect("tools must be present");
-            assert_eq!(
-                tools.len(),
-                main_turn_specs.len(),
-                "recap must send exactly the main turn's tool specs"
+            assert!(
+                body.get("tools")
+                    .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)),
+                "recap must not expose function or hosted tools: {:?}",
+                body.get("tools")
             );
         })
         .await;
 }
 
-/// Hosted tools serialize into the token prefix on the Responses path, so a recap in a backend-search session must send the main turn's hosted
-/// tools or its prefix diverges and cold-misses the cache.
+/// Recap is an auxiliary summary request, so backend-search and function tools
+/// must remain unavailable even when the main turn has them.
 #[tokio::test(flavor = "current_thread")]
-async fn recap_request_sends_hosted_tools_under_backend_search() {
+async fn recap_request_omits_all_tools_under_backend_search() {
     use xai_grok_sampling_types::HostedTool;
     use xai_grok_test_support::MockInferenceServer;
 
@@ -758,35 +752,19 @@ async fn recap_request_sends_hosted_tools_under_backend_search() {
                 .find(|r| r.path.contains("responses"))
                 .expect("a responses request must be recorded");
             let body = recap_req.body.as_ref().expect("recap body must be JSON");
-            let tools = body["tools"].as_array().expect("tools must be present");
-
             assert!(
-                tools
-                    .iter()
-                    .any(|t| t["type"].as_str() == Some("web_search")),
-                "recap must send the main turn's hosted tools: {tools:?}"
-            );
-            // Function tools must still match the main turn's specs exactly.
-            let main_turn_specs =
-                actor.turn_base_tool_specs(&actor.prepare_tool_definitions().await);
-            assert!(!main_turn_specs.is_empty(), "test env must expose tools");
-            let function_tools = tools
-                .iter()
-                .filter(|t| t["type"].as_str() == Some("function"))
-                .count();
-            assert_eq!(
-                function_tools,
-                main_turn_specs.len(),
-                "hosted tools augment, not replace, the main turn's function tools"
+                body.get("tools")
+                    .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)),
+                "recap must not expose backend-search or function tools: {:?}",
+                body.get("tools")
             );
         })
         .await;
 }
 
-/// A recap must serialize the main turn's *effective* hosted tools, so an active per-turn cutoff
-/// reaches the recap's `x_search` entry rather than an unbounded tool.
+/// A per-turn hosted-tool override must not make the tool available to recap.
 #[tokio::test(flavor = "current_thread")]
-async fn recap_hosted_tools_reflect_the_active_per_turn_override() {
+async fn recap_omits_hosted_tools_even_with_a_per_turn_override() {
     use xai_grok_sampling_types::{HostedTool, SearchDateBound, ToolOverrides, XSearchOptions};
     use xai_grok_test_support::MockInferenceServer;
 
@@ -849,15 +827,11 @@ async fn recap_hosted_tools_reflect_the_active_per_turn_override() {
                 .find(|r| r.path.contains("responses"))
                 .expect("a responses request must be recorded");
             let body = recap_req.body.as_ref().expect("recap body must be JSON");
-            let tools = body["tools"].as_array().expect("tools must be present");
-            let x_search = tools
-                .iter()
-                .find(|t| t["type"].as_str() == Some("x_search"))
-                .expect("recap must send the x_search hosted tool");
-            assert_eq!(
-                x_search["to_date"].as_str(),
-                Some("2024-03-15"),
-                "recap must serialize the per-turn override's cutoff, not the unbounded seed: {x_search:?}"
+            assert!(
+                body.get("tools")
+                    .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)),
+                "recap must remain tool-free despite the active override: {:?}",
+                body.get("tools")
             );
         })
         .await;

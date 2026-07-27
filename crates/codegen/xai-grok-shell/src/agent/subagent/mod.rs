@@ -2005,15 +2005,28 @@ fn resolve_subagent_source_repo(ctx: &SubagentSpawnContext) -> std::path::PathBu
 }
 enum SubagentWaitOutcome {
     Cancelled,
+    RuntimeLimit,
     TurnResult(Box<Result<SubagentPromptTurnResult, oneshot::error::RecvError>>),
 }
+/// Absolute wall-clock limit for one subagent, including foreground agents
+/// that explicitly request an unbounded await. This is deliberately not
+/// configurable: callers may choose a shorter turn/await limit, never a
+/// longer runtime.
+const SUBAGENT_HARD_RUNTIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 async fn await_subagent_turn_or_cancellation(
     prompt_rx: oneshot::Receiver<SubagentPromptTurnResult>,
     cancel_token: CancellationToken,
+    already_elapsed: std::time::Duration,
 ) -> SubagentWaitOutcome {
+    let remaining = SUBAGENT_HARD_RUNTIME_LIMIT.saturating_sub(already_elapsed);
     tokio::select! {
-        _ = cancel_token.cancelled() => SubagentWaitOutcome::Cancelled,
+        biased;
         turn_result = prompt_rx => SubagentWaitOutcome::TurnResult(Box::new(turn_result)),
+        _ = cancel_token.cancelled() => SubagentWaitOutcome::Cancelled,
+        _ = tokio::time::sleep(remaining) => {
+            cancel_token.cancel();
+            SubagentWaitOutcome::RuntimeLimit
+        },
     }
 }
 /// Max time a blocking `spawn_subagent` may hold the turn before it is

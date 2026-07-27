@@ -2,6 +2,72 @@
 //! facts/gates and retry, sampler config reconstruction, sampling-failure
 //! recovery, and per-response usage recording.
 use super::*;
+
+/// Fail-safe context limits for connected routes whose provider discovery did
+/// not return model metadata. Inheriting the primary model's (potentially much
+/// larger) window can make fallback requests overflow before compaction runs.
+const UNKNOWN_ACCOUNT_ROUTE_CONTEXT_WINDOW: u64 = 16_384;
+const APPLE_FOUNDATION_MODELS_CONTEXT_WINDOW: u64 = 4_096;
+const UNKNOWN_ACCOUNT_ROUTE_MAX_COMPLETION_TOKENS: u32 = 2_048;
+
+fn conservative_unknown_route_context_window(provider_id: &str) -> u64 {
+    if provider_id == crate::accounts::storage::ProviderId::APPLE {
+        APPLE_FOUNDATION_MODELS_CONTEXT_WINDOW
+    } else {
+        UNKNOWN_ACCOUNT_ROUTE_CONTEXT_WINDOW
+    }
+}
+
+fn uncatalogued_route_limits(
+    provider_id: &str,
+    discovered_context_window: Option<u64>,
+) -> (u64, u32) {
+    (
+        discovered_context_window
+            .unwrap_or_else(|| conservative_unknown_route_context_window(provider_id)),
+        UNKNOWN_ACCOUNT_ROUTE_MAX_COMPLETION_TOKENS,
+    )
+}
+
+fn clamp_route_completion_tokens(
+    configured_cap: Option<u32>,
+    effective_window_tokens: u64,
+    rendered_input_tokens: u64,
+    safety_margin_tokens: u64,
+) -> u32 {
+    let available_output = effective_window_tokens
+        .saturating_sub(rendered_input_tokens)
+        .saturating_sub(safety_margin_tokens);
+    u32::try_from(
+        configured_cap
+            .map(u64::from)
+            .unwrap_or(UNKNOWN_ACCOUNT_ROUTE_MAX_COMPLETION_TOKENS.into())
+            .min(available_output)
+            .max(1),
+    )
+    .expect("route output cap fits u32")
+}
+
+fn fallback_route_requires_compaction(
+    context_window_tokens: u64,
+    rendered_input_tokens: u64,
+    is_subagent: bool,
+) -> bool {
+    let session_kind = if is_subagent {
+        crate::session::compaction_config::ContextSessionKind::Subagent
+    } else {
+        crate::session::compaction_config::ContextSessionKind::Main
+    };
+    crate::session::compaction_config::ContextPolicy::default()
+        .pressure(
+            session_kind,
+            rendered_input_tokens,
+            context_window_tokens,
+            None,
+        )
+        .hard_guard
+}
+
 /// Auth-failure detector for tool errors. Matches strictly on HTTP 401
 /// when the error carries a structured status code, mirroring
 /// `SamplingError::is_auth_error` in xai-grok-sampling-types: 403 is
@@ -445,7 +511,13 @@ impl SessionActor {
             SessionTokenAuthGate::new(auth_method.as_deref(), model_facts.byok, &cfg.base_url);
         let account_route = crate::accounts::AccountManager::load()
             .ok()
-            .and_then(|manager| manager.find_enabled_route(&cfg.base_url, &cfg.model));
+            .and_then(|manager| {
+                manager.find_enabled_route_with_credential(
+                    &cfg.base_url,
+                    &cfg.model,
+                    creds.api_key.as_deref(),
+                )
+            });
         let use_bearer_resolver = account_route.is_none() && gate.active();
         self.log_auth_gate_unknown("reconstruct_full_config", gate, &cfg.base_url);
         let auth_scheme = account_route
@@ -502,9 +574,10 @@ impl SessionActor {
             .band(session_kind)
             .effective_window_tokens(cfg.context_window.get(), None);
         let rendered_input = self.chat_state_handle.get_estimated_total_tokens().await;
+        let (_, hard_safety_margin_tokens) = context_policy.hard_guard_reserves(effective_window);
         let available_output = effective_window
             .saturating_sub(rendered_input)
-            .saturating_sub(context_policy.hard_safety_margin_tokens);
+            .saturating_sub(hard_safety_margin_tokens);
         let configured_output = cfg
             .max_completion_tokens
             .map(u64::from)
@@ -785,6 +858,112 @@ impl SessionActor {
         }
         sampler_config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
         self.sampler_handle.update_config(sampler_config);
+    }
+
+    /// Apply one connected-account route to the active session's full sampler
+    /// configuration.
+    ///
+    /// This is shared by normal turns and compaction so provider protocol,
+    /// capabilities, authentication, and catalog quirks cannot drift between
+    /// the two paths.
+    pub(crate) async fn stable_sampler_config_for_account_route(
+        &self,
+        route: &crate::accounts::ResolvedRoute,
+    ) -> SamplingConfig {
+        let mut config = self.reconstruct_full_config().await;
+        let models = self.models_manager.models();
+        let provider_id = route.provider.as_str();
+        let mut catalog_backend = false;
+        if let Some(entry) = crate::accounts::catalog_entry_for_route(route, &models) {
+            config.max_completion_tokens = entry.max_completion_tokens;
+            config.temperature = entry.temperature;
+            config.top_p = entry.top_p;
+            config.api_backend = entry.api_backend.clone();
+            config.capabilities = entry.capabilities.clone();
+            config.wire_quirks = entry.wire_quirks;
+            config.context_window = entry.context_window.get();
+            config.reasoning_effort = entry.reasoning_effort;
+            config.stream_tool_calls = entry.stream_tool_calls.unwrap_or(false);
+            config.supports_backend_search = entry.supports_backend_search;
+            config.compactions_remaining = entry.compactions_remaining;
+            config.compaction_at_tokens = entry.compaction_at_tokens;
+            config.extra_headers = entry.extra_headers.clone();
+            catalog_backend = true;
+        } else {
+            let (context_window, max_completion_tokens) =
+                uncatalogued_route_limits(provider_id, route.context_window);
+            config.context_window = context_window;
+            config.max_completion_tokens = Some(max_completion_tokens);
+        }
+        config.model.clone_from(&route.model_id);
+        config.api_key.clone_from(&route.credential);
+        config.bearer_resolver = None;
+        config.attribution_callback = None;
+        config.effective_service_tier = Default::default();
+        config.hosted_multi_agent = Default::default();
+        if provider_id == crate::accounts::storage::ProviderId::APPLE {
+            config.base_url = if route.base_url.is_empty() {
+                "native://apple-foundation-models".to_owned()
+            } else {
+                route.base_url.clone()
+            };
+            config.api_key = None;
+            config.bearer_resolver = None;
+            config.transport = xai_grok_sampling_types::InferenceTransport::AppleFoundationModels;
+            config.auth_scheme = xai_grok_sampler::AuthScheme::None;
+            config.capabilities.tools = false;
+        } else if provider_id == crate::accounts::storage::ProviderId::ANTHROPIC {
+            config.base_url.clone_from(&route.base_url);
+            config.transport = xai_grok_sampling_types::InferenceTransport::Http;
+            config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            config.auth_scheme = xai_grok_sampler::AuthScheme::XApiKey;
+        } else {
+            config.base_url.clone_from(&route.base_url);
+            config.transport = xai_grok_sampling_types::InferenceTransport::Http;
+            if !catalog_backend {
+                config.api_backend = xai_grok_sampling_types::ApiBackend::ChatCompletions;
+            }
+            config.auth_scheme = if route.credential.is_some() {
+                xai_grok_sampler::AuthScheme::Bearer
+            } else {
+                xai_grok_sampler::AuthScheme::None
+            };
+        }
+        if self.tool_context.task_output_token_budget.is_some()
+            || self.tool_context.sampler_retry_only_before_output
+        {
+            config.doom_loop_recovery = None;
+        }
+        config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
+        config
+    }
+
+    /// Route config for a normal model turn. Compaction and recap use the
+    /// stable variant above because their own budgets must not inherit the
+    /// current turn's shrinking output headroom.
+    pub(crate) async fn sampler_config_for_account_route(
+        &self,
+        route: &crate::accounts::ResolvedRoute,
+    ) -> SamplingConfig {
+        let mut config = self.stable_sampler_config_for_account_route(route).await;
+        let context_policy = crate::session::compaction_config::ContextPolicy::default();
+        let session_kind = if self.startup_hints.is_subagent {
+            crate::session::compaction_config::ContextSessionKind::Subagent
+        } else {
+            crate::session::compaction_config::ContextSessionKind::Main
+        };
+        let effective_window = context_policy
+            .band(session_kind)
+            .effective_window_tokens(config.context_window, None);
+        let rendered_input = self.chat_state_handle.get_estimated_total_tokens().await;
+        let (_, safety_margin) = context_policy.hard_guard_reserves(effective_window);
+        config.max_completion_tokens = Some(clamp_route_completion_tokens(
+            config.max_completion_tokens,
+            effective_window,
+            rendered_input,
+            safety_margin,
+        ));
+        config
     }
     fn log_terminal_failure(&self, error_type: &str, status_code: Option<u16>, message: &str) {
         let auth = self
@@ -1143,59 +1322,91 @@ impl SessionActor {
     ) -> Result<SamplerTurnOutcome, acp::Error> {
         self.prepare_sampler_for_turn().await;
         let primary_config = self.reconstruct_full_config().await;
-        let fallback_routes = crate::accounts::AccountManager::load()
-            .map(|manager| manager.fallback_routes())
-            .unwrap_or_default();
+        let route_plan = crate::accounts::AccountManager::load()
+            .map(|manager| {
+                manager.runtime_route_plan(
+                    &primary_config.base_url,
+                    &primary_config.model,
+                    primary_config.api_key.as_deref(),
+                )
+            })
+            .unwrap_or_else(|_| crate::accounts::RuntimeRoutePlan {
+                primary: None,
+                primary_key: crate::accounts::secret_free_primary_key(
+                    &primary_config.base_url,
+                    &primary_config.model,
+                ),
+                start_with_primary: true,
+                fallback_routes: Vec::new(),
+            });
+        if route_plan.is_exhausted() {
+            const MESSAGE: &str = "All configured model routes are temporarily unavailable. \
+                Check `/connect status` or retry later.";
+            self.log_terminal_failure("routes_unavailable", None, MESSAGE);
+            self.send_xai_notification(XaiSessionUpdate::RetryState(
+                crate::extensions::notification::RetryState::Failed {
+                    error_type: "routes_unavailable".to_owned(),
+                    message: MESSAGE.to_owned(),
+                },
+            ))
+            .await;
+            return Err(acp::Error::new(
+                crate::sampling::error::RATE_LIMITED_ERROR_CODE,
+                "No model route is currently available".to_owned(),
+            )
+            .data(MESSAGE));
+        }
+        let fallback_routes = route_plan.fallback_routes;
+        let primary_route = route_plan.primary;
+        let primary_key = route_plan.primary_key;
         let mut fallback_index = 0usize;
-        let mut next_route: Option<crate::accounts::ResolvedRoute> = None;
+        let mut next_route: Option<crate::accounts::ResolvedRoute> =
+            if !route_plan.start_with_primary {
+                let route = fallback_routes.first().cloned();
+                if route.is_some() {
+                    fallback_index = 1;
+                }
+                route
+            } else {
+                None
+            };
         let mut attempted_routes = std::collections::HashSet::new();
+        if let Some(route) = next_route.as_ref() {
+            attempted_routes.insert(route.route_id.clone());
+        }
 
         loop {
             let mut attempt_request = request.clone();
             if let Some(route) = next_route.as_ref() {
-                let mut config = self.reconstruct_full_config().await;
-                let models = self.models_manager.models();
-                let mut catalog_backend = false;
-                if let Some(entry) = crate::accounts::catalog_entry_for_route(route, &models) {
-                    config.max_completion_tokens = entry.max_completion_tokens;
-                    config.temperature = entry.temperature;
-                    config.top_p = entry.top_p;
-                    config.api_backend = entry.api_backend.clone();
-                    config.capabilities = entry.capabilities.clone();
-                    config.wire_quirks = entry.wire_quirks;
-                    config.context_window = entry.context_window.get();
-                    config.reasoning_effort = entry.reasoning_effort;
-                    config.stream_tool_calls = entry.stream_tool_calls.unwrap_or(false);
-                    config.supports_backend_search = entry.supports_backend_search;
-                    config.compactions_remaining = entry.compactions_remaining;
-                    config.compaction_at_tokens = entry.compaction_at_tokens;
-                    config.extra_headers = entry.extra_headers.clone();
-                    catalog_backend = true;
-                } else if let Some(context_window) = route.context_window {
-                    config.context_window = context_window;
-                }
-                config.base_url.clone_from(&route.base_url);
-                config.model.clone_from(&route.model_id);
-                config.api_key.clone_from(&route.credential);
-                config.bearer_resolver = None;
-                config.attribution_callback = None;
-                config.effective_service_tier = Default::default();
-                config.hosted_multi_agent = Default::default();
-                config.transport = xai_grok_sampling_types::InferenceTransport::Http;
-                if route.provider.as_str() == crate::accounts::storage::ProviderId::ANTHROPIC {
-                    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
-                    config.auth_scheme = xai_grok_sampler::AuthScheme::XApiKey;
-                } else {
-                    if !catalog_backend {
-                        config.api_backend = xai_grok_sampling_types::ApiBackend::ChatCompletions;
-                    }
-                    config.auth_scheme = if route.credential.is_some() {
-                        xai_grok_sampler::AuthScheme::Bearer
-                    } else {
-                        xai_grok_sampler::AuthScheme::None
+                let config = self.sampler_config_for_account_route(route).await;
+                let rendered_input = self.chat_state_handle.get_estimated_total_tokens().await;
+                if fallback_route_requires_compaction(
+                    config.context_window,
+                    rendered_input,
+                    self.startup_hints.is_subagent,
+                ) {
+                    tracing::info!(
+                        route = %route.display_name(),
+                        rendered_input,
+                        route_context_window = config.context_window,
+                        "compacting before switching to a smaller fallback context"
+                    );
+                    let trigger_info = compaction::AutoCompactTriggerInfo {
+                        tokens_used: rendered_input,
+                        context_window: config.context_window,
+                        percentage: xai_token_estimation::usage_percentage_u8(
+                            rendered_input,
+                            config.context_window,
+                        ),
                     };
+                    if let Err(error) = self.run_compact_only(trigger_info).await {
+                        if Self::is_auth_compact_error(&error) {
+                            return Err(self.surface_compact_auth_failure(error).await);
+                        }
+                        return Err(Self::hard_guard_compaction_failure(&error));
+                    }
+                    return Ok(SamplerTurnOutcome::CompactAndResubmit);
                 }
-                config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
                 self.sampler_handle.update_config(config);
                 attempt_request.model = Some(route.model_id.clone());
             }
@@ -1213,6 +1424,9 @@ impl SessionActor {
                 .await
             {
                 Ok((response, metrics)) => {
+                    if let Some(route) = next_route.as_ref() {
+                        crate::accounts::mark_route_success(&primary_key, &route.route_id);
+                    }
                     let span = tracing::Span::current();
                     span.record("request_id", request_id_str.as_str());
                     if let Some(ttft) = metrics.time_to_first_token_ms {
@@ -1240,9 +1454,12 @@ impl SessionActor {
                     self.turn_stream_drained.lock().take();
                     let info = xai_grok_sampler::SamplingErrorInfo::from(&rich_err);
                     let failover_reason = crate::fallback::runtime_failover_reason(&info);
-                    if let (Some(route), Some(reason)) = (next_route.as_ref(), failover_reason) {
+                    let failed_route = next_route.as_ref().or(primary_route.as_ref());
+                    if let Some(reason) = failover_reason {
+                        let failed_route_id = failed_route
+                            .map_or(primary_key.as_str(), |route| route.route_id.as_str());
                         crate::accounts::mark_route_cooldown(
-                            &route.route_id,
+                            failed_route_id,
                             reason.as_str(),
                             info.retry_after_secs,
                         );
@@ -1253,13 +1470,7 @@ impl SessionActor {
                         let mut advanced = false;
                         while let Some(route) = fallback_routes.get(fallback_index).cloned() {
                             fallback_index += 1;
-                            let duplicates_primary = route.base_url.trim_end_matches('/')
-                                == primary_config.base_url.trim_end_matches('/')
-                                && route.model_id == primary_config.model
-                                && route.credential == primary_config.api_key;
-                            if duplicates_primary
-                                || !crate::accounts::route_is_available(&route.route_id)
-                            {
+                            if !crate::accounts::route_is_available(&route.route_id) {
                                 continue;
                             }
                             if !attempted_routes.insert(route.route_id.clone()) {
@@ -1287,10 +1498,11 @@ impl SessionActor {
                             continue;
                         }
                     }
-                    return match self
-                        .handle_sampling_failure_with_policy(info, next_route.is_none())
-                        .await?
-                    {
+                    // A fallback may have a smaller context window than the
+                    // stored primary. Context overflow is not a failover
+                    // reason, but it must still be allowed to compact and
+                    // resubmit through the same shared route plan.
+                    return match self.handle_sampling_failure_with_policy(info, true).await? {
                         SamplerFailureRecovery::CompactAndResubmit => {
                             Ok(SamplerTurnOutcome::CompactAndResubmit)
                         }
@@ -1625,5 +1837,56 @@ mod configured_cutoff_tests {
             let inherited = super::resolve_configured_cutoff(seed.clone(), base.as_ref());
             assert_eq!(wire_echo, inherited, "seed={seed:?} base={base:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod connected_route_context_tests {
+    #[test]
+    fn unknown_http_route_does_not_inherit_a_large_primary_window() {
+        assert_eq!(
+            super::uncatalogued_route_limits("custom", None),
+            (16_384, 2_048)
+        );
+        assert_eq!(
+            super::uncatalogued_route_limits("custom", Some(32_000)),
+            (32_000, 2_048)
+        );
+    }
+
+    #[test]
+    fn unknown_apple_route_uses_the_verified_native_window() {
+        assert_eq!(
+            super::conservative_unknown_route_context_window(
+                crate::accounts::storage::ProviderId::APPLE
+            ),
+            4_096
+        );
+    }
+
+    #[test]
+    fn route_output_cap_is_stable_then_clamped_to_its_own_headroom() {
+        assert_eq!(
+            super::clamp_route_completion_tokens(Some(2_048), 16_384, 0, 2_048),
+            2_048
+        );
+        assert_eq!(
+            super::clamp_route_completion_tokens(Some(32_768), 16_384, 10_000, 2_048),
+            4_336
+        );
+        assert_eq!(
+            super::clamp_route_completion_tokens(Some(2_048), 16_384, 15_000, 2_048),
+            1
+        );
+    }
+
+    #[test]
+    fn smaller_custom_fallback_compacts_before_a_headerless_overflow() {
+        assert!(super::fallback_route_requires_compaction(
+            16_384, 12_000, false
+        ));
+        assert!(!super::fallback_route_requires_compaction(
+            16_384, 9_000, false
+        ));
     }
 }

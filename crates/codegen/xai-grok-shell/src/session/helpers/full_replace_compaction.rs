@@ -137,9 +137,12 @@ pub(crate) struct ShellCompactionSampler {
     resolved_prompt: Option<String>,
     tools: Vec<ToolSpec>,
     hosted_tools: Vec<HostedTool>,
-    client: OaiCompatClient,
+    routes: Vec<ShellCompactionRoute>,
+    /// Stable identity of the selected session route. Runtime routing uses it
+    /// to keep a successful fallback sticky for later model and compaction
+    /// calls without persisting any credential material.
+    primary_route_key: Option<String>,
     session_id: acp::SessionId,
-    sampling_config: SamplingConfig,
     /// Per-chunk idle timeout forwarded to `generate_session_compact`: a stalled
     /// summarizer stream (no model-output chunk for this long) fails instead of
     /// hanging.
@@ -152,6 +155,17 @@ pub(crate) struct ShellCompactionSampler {
     last_success: Mutex<Option<CompactOutput>>,
 }
 
+/// One concrete account/model route available to the compaction sampler.
+///
+/// The struct intentionally has no `Debug` implementation: both the client
+/// and sampling config may contain credentials.
+pub(crate) struct ShellCompactionRoute {
+    pub(crate) route_id: Option<String>,
+    pub(crate) display_name: String,
+    pub(crate) client: OaiCompatClient,
+    pub(crate) sampling_config: SamplingConfig,
+}
+
 impl ShellCompactionSampler {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -160,9 +174,9 @@ impl ShellCompactionSampler {
         resolved_prompt: Option<String>,
         tools: Vec<ToolSpec>,
         hosted_tools: Vec<HostedTool>,
-        client: OaiCompatClient,
+        routes: Vec<ShellCompactionRoute>,
+        primary_route_key: Option<String>,
         session_id: acp::SessionId,
-        sampling_config: SamplingConfig,
         idle_timeout: Duration,
         wall_clock_budget_secs: u64,
         tool_choice: crate::util::config::CompactionToolChoice,
@@ -173,9 +187,9 @@ impl ShellCompactionSampler {
             resolved_prompt,
             tools,
             hosted_tools,
-            client,
+            routes,
+            primary_route_key,
             session_id,
-            sampling_config,
             idle_timeout,
             wall_clock_budget_secs,
             tool_choice,
@@ -223,34 +237,90 @@ impl CompactionSampler for ShellCompactionSampler {
             )
         };
 
-        match generate_session_compact(
-            chat_history,
-            self.tools.clone(),
-            self.hosted_tools.clone(),
-            self.client.clone(),
-            self.session_id.clone(),
-            &self.sampling_config,
-            self.idle_timeout,
-            self.wall_clock_budget_secs,
-            self.tool_choice,
-        )
-        .await
-        {
-            Ok(output) => {
-                validate_compact_output(&output, self.use_short_prompt).map_err(|reason| {
-                    CompactionSampleError::Other(anyhow::anyhow!(
-                        "compaction summary validation failed: {reason}"
-                    ))
-                })?;
-                let response = output.content.clone();
-                *self.last_success.lock().unwrap() = Some(output);
-                Ok(LlmCompactionOutput {
-                    response,
-                    thinking: String::new(),
-                })
+        let mut attempted_routes = 0usize;
+        let mut saw_route_failover = false;
+        for route in &self.routes {
+            if route
+                .route_id
+                .as_deref()
+                .is_some_and(|route_id| !crate::accounts::route_is_available(route_id))
+            {
+                continue;
             }
-            Err(failure) => Err(compact_failure_to_sample_error(failure)),
+            attempted_routes += 1;
+            match generate_session_compact(
+                chat_history.clone(),
+                self.tools.clone(),
+                self.hosted_tools.clone(),
+                route.client.clone(),
+                self.session_id.clone(),
+                &route.sampling_config,
+                self.idle_timeout,
+                self.wall_clock_budget_secs,
+                self.tool_choice,
+            )
+            .await
+            {
+                Ok(output) => {
+                    validate_compact_output(&output, self.use_short_prompt).map_err(|reason| {
+                        CompactionSampleError::Other(anyhow::anyhow!(
+                            "compaction summary validation failed: {reason}"
+                        ))
+                    })?;
+                    if let (Some(primary_route_key), Some(route_id)) =
+                        (self.primary_route_key.as_deref(), route.route_id.as_deref())
+                        && primary_route_key != route_id
+                    {
+                        crate::accounts::mark_route_success(primary_route_key, route_id);
+                    }
+                    let response = output.content.clone();
+                    *self.last_success.lock().unwrap() = Some(output);
+                    return Ok(LlmCompactionOutput {
+                        response,
+                        thinking: String::new(),
+                    });
+                }
+                Err(failure @ CompactFailure::Failover { .. }) => {
+                    saw_route_failover = true;
+                    let CompactFailure::Failover {
+                        error,
+                        reason,
+                        retry_after_secs,
+                    } = &failure
+                    else {
+                        unreachable!()
+                    };
+                    if let Some(route_id) = route.route_id.as_deref() {
+                        crate::accounts::mark_route_cooldown(
+                            route_id,
+                            reason.as_str(),
+                            *retry_after_secs,
+                        );
+                    }
+                    tracing::warn!(
+                        route = %route.display_name,
+                        reason = reason.as_str(),
+                        error = %acp_error_message(error),
+                        "compaction route unavailable; trying the next configured route"
+                    );
+                    continue;
+                }
+                Err(failure) => return Err(compact_failure_to_sample_error(failure)),
+            }
         }
+        if saw_route_failover || (attempted_routes == 0 && !self.routes.is_empty()) {
+            // Deterministic for the current cooldown boundary. Keep provider
+            // response bodies out of the shared engine error and do not spend
+            // its retry budget calling the same unavailable routes again.
+            return Err(CompactionSampleError::Build(
+                "all compaction routes are temporarily unavailable because a usage limit or \
+                 rate limit was reached"
+                    .to_string(),
+            ));
+        }
+        Err(CompactionSampleError::Build(
+            "no compaction route is available".to_string(),
+        ))
     }
 }
 
@@ -268,6 +338,7 @@ fn compact_failure_to_sample_error(failure: CompactFailure) -> CompactionSampleE
     let (deterministic, err) = match failure {
         CompactFailure::Deterministic(err) => (true, err),
         CompactFailure::Transient(err) => (false, err),
+        CompactFailure::Failover { error, .. } => (false, error),
     };
     let message = acp_error_message(&err);
     if deterministic {

@@ -48,6 +48,7 @@ When the main agent identifies work to delegate, it calls the `spawn_subagent` t
 - Its own context window, independent of the parent
 - A toolset determined by its agent type and optional capability mode
 - Optional persona instructions applied during resolution
+- A hard 30-minute wall-clock limit; Bandicot cancels the child when the limit is reached
 
 The parent receives the child's output -- usually a summary -- when the child finishes.
 

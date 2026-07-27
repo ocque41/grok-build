@@ -19,6 +19,7 @@
 //!
 //! **Not retried** (Fatal immediately):
 //! - 400, 401, 403, 404, 408, 422 (client errors)
+//! - Hard quota / billing exhaustion (including provider-specific 429s)
 //! - `Auth` / `InvalidConfiguration` (credential/config issues)
 //! - `IdleTimeout` (model stuck, retry would stall again)
 //! - `Serialization` (response parsing failure)
@@ -202,6 +203,14 @@ pub fn classify_error(
         return RetryDecision::Retry {
             backoff: doom_loop_backoff(retry_count + 1),
         };
+    }
+
+    // Hard quota and billing exhaustion cannot recover during transport
+    // backoff. Surface it immediately so the session can advance its account
+    // fallback chain. This must precede the generic 429 branch because several
+    // providers report exhausted weekly/monthly allowances as HTTP 429.
+    if err.is_quota_exhausted() {
+        return RetryDecision::Fatal(clone_error(err));
     }
 
     // Rate-limited (429): cap retries at the rate-limit threshold to
@@ -619,6 +628,38 @@ mod tests {
                 assert_eq!(backoff, Duration::from_secs(7));
             }
             other => panic!("expected RetryWithBackoff, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_hard_quota_429_is_fatal_before_transport_backoff() {
+        let err = SamplingError::Api {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "Weekly usage limit reached".to_string(),
+            model_metadata: None,
+            retry_after_secs: Some(120),
+            should_retry: None,
+        };
+        match classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD) {
+            RetryDecision::Fatal(SamplingError::Api { status, .. }) => {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            }
+            other => panic!("expected immediate Fatal for hard quota, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_temporary_429_still_honors_transport_backoff() {
+        let err = api_err_with_retry_after(StatusCode::TOO_MANY_REQUESTS, 11);
+        match classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD) {
+            RetryDecision::RetryWithBackoff {
+                backoff,
+                is_rate_limited,
+            } => {
+                assert!(is_rate_limited);
+                assert_eq!(backoff, Duration::from_secs(11));
+            }
+            other => panic!("expected ordinary 429 backoff, got {other:?}"),
         }
     }
 

@@ -2891,6 +2891,31 @@ fn subagent_await_budget_default_and_override() {
     assert_eq!(subagent_await_budget(), SUBAGENT_AWAIT_BUDGET);
     unsafe { std::env::remove_var("GROK_SUBAGENT_AWAIT_BUDGET_MS") };
 }
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn stalled_subagent_is_cancelled_at_the_hard_30_minute_limit() {
+    let (_prompt_tx, prompt_rx) = tokio::sync::oneshot::channel::<SubagentPromptTurnResult>();
+    let cancel_token = CancellationToken::new();
+    let wait = tokio::spawn(await_subagent_turn_or_cancellation(
+        prompt_rx,
+        cancel_token.clone(),
+        std::time::Duration::ZERO,
+    ));
+    tokio::task::yield_now().await;
+
+    tokio::time::advance(SUBAGENT_HARD_RUNTIME_LIMIT - std::time::Duration::from_millis(1)).await;
+    assert!(!wait.is_finished(), "subagent must remain active before the cap");
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+
+    assert!(matches!(
+        wait.await.expect("wait task must finish"),
+        SubagentWaitOutcome::RuntimeLimit
+    ));
+    assert!(
+        cancel_token.is_cancelled(),
+        "runtime expiry must cancel the child session"
+    );
+}
 #[test]
 fn summarize_tool_config_uses_name_override_and_strips_namespace() {
     use xai_grok_tools::registry::types::{ToolConfig, ToolServerConfig};

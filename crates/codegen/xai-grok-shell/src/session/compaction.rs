@@ -14,6 +14,11 @@ use crate::session::compaction_config::{
     SUPPRESS_TURN, SUPPRESS_UNTIL_SUCCESS, transition_after_model_sample,
     transition_after_tool_batch_committed, transition_before_model_request,
 };
+
+/// Terminal ACP code used when the conversation cannot be made safe for
+/// another model request. Completion-requirement recovery must not append more
+/// messages and retry this condition.
+const HARD_CONTEXT_COMPACTION_ERROR_CODE: i32 = -32004;
 use crate::session::helpers::CompactionStateContext;
 use crate::session::helpers::compaction_context::CompactionInputs;
 use crate::session::helpers::compaction_context::to_system_reminder;
@@ -443,6 +448,91 @@ pub(crate) struct AutoCompactTriggerInfo {
     pub context_window: u64,
     pub percentage: u8,
 }
+
+const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
+const COMPACTION_PROMPT_RESERVE_TOKENS: u64 = 512;
+
+fn compaction_summary_output_tokens(
+    policy_cap: u64,
+    configured_cap: Option<u32>,
+    effective_window_tokens: u64,
+) -> u64 {
+    policy_cap
+        .min(configured_cap.map(u64::from).unwrap_or(policy_cap))
+        .min((effective_window_tokens / 2).max(1))
+}
+
+fn restore_configured_compaction_output_cap(
+    config: &mut xai_grok_sampler::SamplerConfig,
+    configured_cap: Option<u32>,
+) {
+    config.max_completion_tokens = configured_cap;
+}
+
+fn compaction_input_budgets(
+    effective_window_tokens: u64,
+    summary_output_tokens: u64,
+    prompt_reserve_tokens: u64,
+) -> (u64, u64) {
+    let baseline_reserve = SUMMARY_BUDGET_RESERVE_TOKENS.min(effective_window_tokens / 2);
+    let summary_reserve = baseline_reserve
+        .max(summary_output_tokens.saturating_add(prompt_reserve_tokens))
+        .min(effective_window_tokens.saturating_sub(1));
+    let fitted = effective_window_tokens.saturating_sub(summary_reserve);
+    let lossy = (effective_window_tokens.saturating_mul(7) / 10).min(fitted);
+    (fitted, lossy)
+}
+
+fn compaction_prompt_reserve_tokens(
+    resolved_prompt: Option<&str>,
+    use_short_prompt: bool,
+    user_context: Option<&str>,
+) -> u64 {
+    let (prompt, resolved_context_tokens) = if let Some(prompt) = resolved_prompt {
+        (
+            prompt.to_owned(),
+            user_context
+                .map(xai_token_estimation::estimate_tokens)
+                .unwrap_or(0)
+                .saturating_add(user_context.is_some().then_some(128).unwrap_or(0)),
+        )
+    } else {
+        (
+            crate::session::helpers::session_compact::build_compaction_prompt(
+                user_context,
+                use_short_prompt,
+            ),
+            0,
+        )
+    };
+    xai_token_estimation::estimate_tokens(&prompt)
+        .saturating_add(resolved_context_tokens)
+        .saturating_add(64)
+        .max(COMPACTION_PROMPT_RESERVE_TOKENS)
+}
+
+fn post_compaction_low_water_target(
+    policy_target_tokens: u64,
+    effective_window_tokens: u64,
+    output_reserve_tokens: u64,
+    safety_margin_tokens: u64,
+) -> u64 {
+    policy_target_tokens.min(
+        effective_window_tokens
+            .saturating_sub(output_reserve_tokens)
+            .saturating_sub(safety_margin_tokens)
+            .saturating_sub(1),
+    )
+}
+
+fn post_compaction_tool_tokens(route_sends_tools: bool, normal_tool_tokens: u64) -> u64 {
+    if route_sends_tools {
+        normal_tool_tokens
+    } else {
+        0
+    }
+}
+
 /// Why auto-compaction was suppressed after a deterministic failure.
 /// [`SuppressReason::as_str`] is a stable telemetry value (BQ/OTLP/dashboards key
 /// off it) — don't rename the strings.
@@ -691,7 +781,8 @@ impl SessionActor {
                 SuppressReason::Size => "this conversation is too large to compact.",
                 SuppressReason::Schema => "this conversation can't be summarized.",
                 SuppressReason::Other => {
-                    "it'll retry on the next turn, or start a new session using /new."
+                    "compaction failed after its retry limit. It will retry on the next turn; \
+                     details were written to the Bandicot logs."
                 }
             };
             self.send_xai_notification(
@@ -706,16 +797,21 @@ impl SessionActor {
     /// [`SuppressReason`] (drives telemetry + sticky-vs-per-turn scope).
     fn classify_suppress_reason(error_msg: &str) -> SuppressReason {
         let m = error_msg.to_ascii_lowercase();
-        if m.contains("spending-limit")
+        if is_context_length_error(&m) {
+            SuppressReason::Size
+        } else if xai_grok_sampling_types::is_quota_exhausted_message(&m)
+            || m.contains("spending-limit")
             || m.contains("spending limit")
             || m.contains("out of credits")
             || m.contains("usage balance exhausted")
             || m.contains("usage limit reached")
         {
             SuppressReason::CreditBlock
-        } else if is_context_length_error(&m) {
-            SuppressReason::Size
-        } else if m.contains("status 401") || m.contains("unauthorized") {
+        } else if m.contains("status 401")
+            || m.contains("unauthorized")
+            || m.contains("authentication failed")
+            || m.contains("authentication required")
+        {
             SuppressReason::Auth
         } else if m.contains("invalid_request_error") {
             SuppressReason::Schema
@@ -735,6 +831,35 @@ impl SessionActor {
             None => err.message.clone(),
         }
     }
+
+    /// Content-free failure text safe for the session transcript and pager.
+    ///
+    /// Upstream errors can contain request URLs or provider response bodies.
+    /// Keep those in structured logs and expose only the stable failure class.
+    pub(crate) fn safe_auto_compact_error(err: &acp::Error) -> String {
+        match Self::classify_suppress_reason(&Self::acp_error_message(err)) {
+            SuppressReason::CreditBlock => {
+                "Compaction could not run because every configured route is out of quota or \
+                 blocked by a spending limit."
+                    .to_string()
+            }
+            SuppressReason::Size => {
+                "Compaction could not fit this conversation into the model context window."
+                    .to_string()
+            }
+            SuppressReason::Auth => {
+                "Compaction authentication failed. Reconnect the account and retry.".to_string()
+            }
+            SuppressReason::Schema => {
+                "The provider rejected the compaction request format.".to_string()
+            }
+            SuppressReason::Other => {
+                "Compaction failed after its retry limit. It will retry on the next turn; \
+                 details were written to the Bandicot logs."
+                    .to_string()
+            }
+        }
+    }
     /// Auth/401 compact failure — abort for reauth resubmit; don't sample oversized.
     pub(crate) fn is_auth_compact_error(err: &acp::Error) -> bool {
         matches!(
@@ -746,25 +871,20 @@ impl SessionActor {
     /// Separate from `AutoCompactFailed` (user-facing); this aborts the turn.
     pub(crate) async fn surface_compact_auth_failure(&self, err: acp::Error) -> acp::Error {
         use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
-        let detailed = Self::acp_error_message(&err);
-        let message = if detailed.to_ascii_lowercase().contains("unauthorized") {
-            detailed
-        } else {
-            format!(
-                "Unauthorized (401): compaction failed — re-authenticate with /login \
-                 and retry. ({detailed})"
-            )
-        };
+        let _ = err;
+        let message =
+            "Compaction authentication failed. Reconnect the account and retry.".to_string();
         tracing::warn!(
             session_id = %self.session_info.id.0,
-            error = %message,
+            error_type = "auth",
             "auto-compact auth failure: aborting turn for re-auth"
         );
         xai_grok_telemetry::unified_log::warn(
             "auto-compact auth failure: aborting turn for re-auth",
             Some(self.session_info.id.0.as_ref()),
             Some(serde_json::json!({
-                "message": crate::util::truncate(&message, 300),
+                "error_type": "auth",
+                "status_code": 401,
             })),
         );
         self.send_xai_notification(XaiSessionUpdate::RetryState(
@@ -907,6 +1027,12 @@ impl SessionActor {
             xai_grok_telemetry::events::CompactionTrigger::Auto => "auto",
         };
         let sampling_config = self.chat_state_handle.get_sampling_config().await;
+        // This is the configured model cap stored in chat state. Do not reuse
+        // the normal-turn dynamic cap from `reconstruct_full_config()` below:
+        // near the hard boundary that cap can be reduced to one token.
+        let primary_compaction_output_cap = sampling_config
+            .as_ref()
+            .and_then(|config| config.max_completion_tokens);
         let context_window = sampling_config
             .as_ref()
             .map(|c| c.context_window.get())
@@ -925,11 +1051,30 @@ impl SessionActor {
             );
             span.record("compaction_trigger", trigger_str);
         }
-        let summary_strips_reasoning = sampling_config
-            .as_ref()
-            .map(|c| c.api_backend == ApiBackend::Messages)
+        let fallback_requires_stripped_reasoning = crate::accounts::AccountManager::load()
+            .map(|manager| {
+                manager.fallback_routes().iter().any(|route| {
+                    matches!(
+                        route.provider.as_str(),
+                        crate::accounts::storage::ProviderId::ANTHROPIC
+                            | crate::accounts::storage::ProviderId::APPLE
+                    )
+                })
+            })
             .unwrap_or(false);
-        let model_id = sampling_config.map(|c| c.model).unwrap_or_default();
+        let summary_strips_reasoning = fallback_requires_stripped_reasoning
+            || sampling_config
+                .as_ref()
+                .map(|c| {
+                    c.api_backend == ApiBackend::Messages
+                        || self.model_auth_facts(&c.model).transport
+                            == xai_grok_sampling_types::InferenceTransport::AppleFoundationModels
+                })
+                .unwrap_or(false);
+        let model_id = sampling_config
+            .as_ref()
+            .map(|config| config.model.clone())
+            .unwrap_or_default();
         let compaction = xai_grok_telemetry::events::CompactionScope::begin(
             trigger,
             tokens_before,
@@ -961,7 +1106,6 @@ impl SessionActor {
         } else {
             Vec::new()
         };
-        const SUMMARY_BUDGET_RESERVE_TOKENS: u64 = 32_768;
         let verbatim_input_enabled = self.compaction.verbatim_input;
         let simplified_messages = if verbatim_input_enabled {
             xai_chat_state::compaction_utils::prepare_conversation_for_verbatim_summarization(
@@ -1016,8 +1160,8 @@ impl SessionActor {
             return Err(acp::Error::internal_error()
                 .data("Compaction failed: no system message in simplified conversation"));
         }
+        self.refresh_token_if_expired().await;
         let sampling_config = self.reconstruct_full_config().await;
-        let sampling_client = self.prepare_chat_completion(false).await?;
         let backend_search_active = self.backend_search_active();
         let effective_tool_defs: Vec<xai_grok_sampling_types::ToolDefinition> = self
             .prepare_tool_definitions()
@@ -1062,7 +1206,6 @@ impl SessionActor {
         } else {
             InputStage::Lossy
         };
-        let use_short_prompt = false;
         let started_at = chrono::Utc::now().to_rfc3339();
         let estimated_input_tokens =
             xai_chat_state::estimate_conversation_tokens(&simplified_messages);
@@ -1079,44 +1222,202 @@ impl SessionActor {
             ContextSessionKind::Main
         };
         let band = context_policy.band(session_kind);
-        let effective_window_tokens = band.effective_window_tokens(context_window, None);
-        let prompt_snapshot =
-            self.compaction
-                .prefire
-                .runtime_prompt_snapshot()
-                .map_err(|error| {
-                    acp::Error::internal_error()
-                        .data(format!("failed to load compaction prompt: {error}"))
-                })?;
-        let resolved_prompt = prompt_snapshot.bind(&xai_grok_compaction::SummaryPromptBindings {
-            summary_token_budget: band.summary_max_output_tokens,
-            session_kind: match session_kind {
-                ContextSessionKind::Main => xai_grok_compaction::RuntimeSessionKind::Main,
-                ContextSessionKind::Subagent => xai_grok_compaction::RuntimeSessionKind::Subagent,
-            },
-            effective_window_tokens,
-            trigger_tokens: band.soft_trigger_tokens(effective_window_tokens),
+        let route_plan = crate::accounts::AccountManager::load().ok().map(|manager| {
+            manager.runtime_route_plan(
+                &sampling_config.base_url,
+                &sampling_config.model,
+                sampling_config.api_key.as_deref(),
+            )
         });
-        tracing::info!(
-            prompt_sha256 = prompt_snapshot.sha256(),
+        if route_plan
+            .as_ref()
+            .is_some_and(crate::accounts::RuntimeRoutePlan::is_exhausted)
+        {
+            return Err(acp::Error::internal_error().data(
+                "all compaction routes are temporarily unavailable because a usage limit or \
+                 rate limit was reached",
+            ));
+        }
+        let primary_route_key = route_plan.as_ref().map_or_else(
+            || {
+                crate::accounts::secret_free_primary_key(
+                    &sampling_config.base_url,
+                    &sampling_config.model,
+                )
+            },
+            |plan| plan.primary_key.clone(),
+        );
+        let start_with_primary = route_plan
+            .as_ref()
+            .is_none_or(|plan| plan.start_with_primary);
+        let fallback_routes = route_plan
+            .map(|plan| plan.fallback_routes)
+            .unwrap_or_default();
+
+        // Build every candidate before preparing the shared compaction
+        // payload. Mixed-provider chains use the smallest context/output
+        // budget so the exact same request remains valid after failover.
+        let mut route_candidates: Vec<(
+            Option<crate::accounts::ResolvedRoute>,
+            xai_grok_sampler::SamplerConfig,
+        )> = Vec::new();
+        if start_with_primary {
+            let mut primary_config = sampling_config.clone();
+            restore_configured_compaction_output_cap(
+                &mut primary_config,
+                primary_compaction_output_cap,
+            );
+            route_candidates.push((None, primary_config));
+        }
+        for route in fallback_routes {
+            let config = self.stable_sampler_config_for_account_route(&route).await;
+            route_candidates.push((Some(route), config));
+        }
+        let effective_window_tokens = route_candidates
+            .iter()
+            .map(|(_, config)| band.effective_window_tokens(config.context_window, None))
+            .min()
+            .unwrap_or_else(|| band.effective_window_tokens(context_window, None));
+        let summary_output_tokens = route_candidates
+            .iter()
+            .map(|(_, config)| {
+                let route_window = band.effective_window_tokens(config.context_window, None);
+                compaction_summary_output_tokens(
+                    band.summary_max_output_tokens,
+                    config.max_completion_tokens,
+                    route_window,
+                )
+            })
+            .min()
+            .unwrap_or_else(|| {
+                compaction_summary_output_tokens(
+                    band.summary_max_output_tokens,
+                    sampling_config.max_completion_tokens,
+                    effective_window_tokens,
+                )
+            });
+        // Native Apple routes use a concise prompt and relaxed legacy summary
+        // shape, leaving room for conversation content in their 4K window.
+        let use_short_prompt = route_candidates.iter().any(|(route, config)| {
+            config.transport == xai_grok_sampling_types::InferenceTransport::AppleFoundationModels
+                || route.as_ref().is_some_and(|route| {
+                    route.provider.as_str() == crate::accounts::storage::ProviderId::APPLE
+                })
+        });
+        // Validate the eventual replacement against each route independently.
+        // A mixed HTTP + Apple chain must not combine Apple's 4K window with
+        // HTTP-only tool-schema overhead.
+        let post_compaction_constraints = route_candidates
+            .iter()
+            .map(|(_, config)| {
+                let route_window = band.effective_window_tokens(config.context_window, None);
+                let (output_reserve, safety_margin) =
+                    context_policy.hard_guard_reserves(route_window);
+                let target = post_compaction_low_water_target(
+                    band.post_compaction_target_tokens,
+                    route_window,
+                    output_reserve,
+                    safety_margin,
+                );
+                (
+                    target,
+                    post_compaction_tool_tokens(config.capabilities.tools, compaction_tool_tokens),
+                )
+            })
+            .collect::<Vec<_>>();
+        let resolved_prompt = if use_short_prompt {
+            tracing::info!(
+                effective_window_tokens,
+                summary_token_budget = summary_output_tokens,
+                "using compact native summary prompt"
+            );
+            None
+        } else {
+            let prompt_snapshot =
+                self.compaction
+                    .prefire
+                    .runtime_prompt_snapshot()
+                    .map_err(|error| {
+                        acp::Error::internal_error()
+                            .data(format!("failed to load compaction prompt: {error}"))
+                    })?;
+            let resolved = prompt_snapshot.bind(&xai_grok_compaction::SummaryPromptBindings {
+                summary_token_budget: summary_output_tokens,
+                session_kind: match session_kind {
+                    ContextSessionKind::Main => xai_grok_compaction::RuntimeSessionKind::Main,
+                    ContextSessionKind::Subagent => {
+                        xai_grok_compaction::RuntimeSessionKind::Subagent
+                    }
+                },
+                effective_window_tokens,
+                trigger_tokens: band.soft_trigger_tokens(effective_window_tokens),
+            });
+            tracing::info!(
+                prompt_sha256 = prompt_snapshot.sha256(),
+                effective_window_tokens,
+                summary_token_budget = summary_output_tokens,
+                "resolved runtime compaction prompt"
+            );
+            Some(resolved)
+        };
+        // Compaction deliberately sends no tool definitions. Size the input
+        // against the actual resolved prompt; runtime templates may be much
+        // larger than the old fixed 512-token allowance.
+        let prompt_reserve_tokens = compaction_prompt_reserve_tokens(
+            resolved_prompt.as_deref(),
+            use_short_prompt,
+            user_context.as_deref(),
+        );
+        let (fitted_input_budget, lossy_input_budget) = compaction_input_budgets(
             effective_window_tokens,
-            summary_token_budget = band.summary_max_output_tokens,
-            "resolved runtime compaction prompt"
+            summary_output_tokens,
+            prompt_reserve_tokens,
         );
-        let mut compaction_sampling_config = sampling_config.clone();
-        compaction_sampling_config.max_completion_tokens = Some(
-            u32::try_from(band.summary_max_output_tokens)
-                .expect("compaction summary token cap fits u32"),
-        );
+        let mut compaction_routes = Vec::new();
+        for (route, mut config) in route_candidates {
+            config.max_completion_tokens = Some(
+                u32::try_from(summary_output_tokens)
+                    .expect("compaction summary token cap fits u32"),
+            );
+            config.doom_loop_recovery = None;
+            config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
+            match crate::sampling::Client::new(config.clone()) {
+                Ok(client) => {
+                    let (route_id, display_name) = route.as_ref().map_or_else(
+                        || (primary_route_key.clone(), sampling_config.model.clone()),
+                        |route| (route.route_id.clone(), route.display_name()),
+                    );
+                    compaction_routes.push(
+                        crate::session::helpers::full_replace_compaction::ShellCompactionRoute {
+                            route_id: Some(route_id),
+                            display_name,
+                            client,
+                            sampling_config: config,
+                        },
+                    );
+                }
+                Err(error) => {
+                    let route_name = route.as_ref().map_or_else(
+                        || sampling_config.model.clone(),
+                        |route| route.display_name(),
+                    );
+                    tracing::warn!(
+                        route = %route_name,
+                        error = %error,
+                        "skipping invalid compaction route"
+                    );
+                }
+            }
+        }
         let sampler = crate::session::helpers::full_replace_compaction::ShellCompactionSampler::new(
             use_short_prompt,
             user_context.clone(),
-            Some(resolved_prompt),
+            resolved_prompt,
             Vec::new(),
             Vec::new(),
-            sampling_client,
+            compaction_routes,
+            Some(primary_route_key),
             self.session_info.id.clone(),
-            compaction_sampling_config,
             self.inference_idle_timeout,
             wall_clock_budget_secs,
             self.compaction.tool_choice,
@@ -1135,7 +1436,24 @@ impl SessionActor {
             retry_delay_secs,
             sampling_timeout_secs: 0,
         };
-        let mut request_turns = simplified_messages.clone();
+        let initial_input_budget = if verbatim_input_enabled {
+            fitted_input_budget
+        } else {
+            lossy_input_budget
+        };
+        let mut request_turns = if estimated_input_tokens > initial_input_budget {
+            input_stage = if verbatim_input_enabled {
+                InputStage::VerbatimFitted
+            } else {
+                InputStage::Lossy
+            };
+            xai_chat_state::compaction_utils::fit_conversation_to_budget(
+                simplified_messages.clone(),
+                initial_input_budget,
+            )
+        } else {
+            simplified_messages.clone()
+        };
         let mut input_overflow_rejections: u32 = 0;
         let two_pass_output = self
             .try_two_pass_pass2_apply(user_context.as_deref(), summary_strips_reasoning)
@@ -1209,25 +1527,21 @@ impl SessionActor {
                             let conv = self.chat_state_handle.get_conversation().await;
                             request_turns = match stage {
                                 InputStage::VerbatimFitted => {
-                                    let budget = context_window
-                                        .saturating_sub(SUMMARY_BUDGET_RESERVE_TOKENS)
-                                        .saturating_sub(compaction_tool_tokens);
                                     let verbatim = xai_chat_state::compaction_utils::prepare_conversation_for_verbatim_summarization(
                                         conv,
                                         summary_strips_reasoning,
                                     );
                                     xai_chat_state::compaction_utils::fit_conversation_to_budget(
-                                        verbatim, budget,
+                                        verbatim,
+                                        fitted_input_budget,
                                     )
                                 }
                                 InputStage::Lossy => {
-                                    let lossy_budget = (context_window.saturating_mul(7) / 10)
-                                        .saturating_sub(compaction_tool_tokens);
                                     xai_chat_state::compaction_utils::fit_conversation_to_budget(
                                         xai_chat_state::compaction_utils::prepare_conversation_for_summarization(
                                             conv,
                                         ),
-                                        lossy_budget,
+                                        lossy_input_budget,
                                     )
                                 }
                                 InputStage::Verbatim => {
@@ -1300,6 +1614,21 @@ impl SessionActor {
                     .expect("a successful full-replace sample stashes its CompactOutput"),
             },
             None => {
+                if auto_trigger
+                    && self
+                        .compaction
+                        .auto_compact_suppressed
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        == SUPPRESS_NONE
+                {
+                    let reason = last_error
+                        .as_ref()
+                        .map(Self::acp_error_message)
+                        .map(|message| Self::classify_suppress_reason(&message))
+                        .unwrap_or(SuppressReason::Other);
+                    self.suppress_auto_compaction(reason, estimated_input_tokens, context_window)
+                        .await;
+                }
                 let span = tracing::Span::current();
                 span.record("compaction_attempts", telemetry.attempts as i64);
                 span.record(
@@ -1673,18 +2002,18 @@ impl SessionActor {
                 summary_count,
             })
         };
-        let post_compaction_target_tokens = ContextPolicy::default()
-            .band(if self.startup_hints.is_subagent {
-                ContextSessionKind::Subagent
-            } else {
-                ContextSessionKind::Main
+        let replacement_history_tokens =
+            xai_chat_state::estimate_conversation_tokens(&compacted_history);
+        let ineffective_route = post_compaction_constraints
+            .iter()
+            .map(|(target, tool_tokens)| {
+                (
+                    replacement_history_tokens.saturating_add(*tool_tokens),
+                    *target,
+                )
             })
-            .post_compaction_target_tokens;
-        // Include normal-turn tool definitions because they return immediately
-        // after replacement even though tools are disabled for the summary call.
-        let replacement_tokens = xai_chat_state::estimate_conversation_tokens(&compacted_history)
-            .saturating_add(compaction_tool_tokens);
-        if replacement_tokens > post_compaction_target_tokens {
+            .find(|(replacement_tokens, target)| replacement_tokens > target);
+        if let Some((replacement_tokens, post_compaction_target_tokens)) = ineffective_route {
             return Err(acp::Error::internal_error().data(format!(
                 "compaction replacement is ineffective: estimated {replacement_tokens} tokens exceeds low-water target {post_compaction_target_tokens}"
             )));
@@ -1887,6 +2216,32 @@ impl SessionActor {
             cfg.context_window.get(),
             None,
         ))
+    }
+
+    /// Whether another model request would violate the provider-neutral hard
+    /// safety margin. Callers use this after a failed compaction to stop the
+    /// turn instead of sending a request that is already known not to fit.
+    pub(crate) async fn hard_context_guard_active(&self) -> bool {
+        self.universal_context_pressure()
+            .await
+            .is_some_and(|pressure| pressure.hard_guard)
+    }
+
+    /// Replace provider detail with a stable, content-free terminal error when
+    /// compaction cannot free enough room at the hard context boundary.
+    pub(crate) fn hard_guard_compaction_failure(err: &acp::Error) -> acp::Error {
+        acp::Error::new(
+            HARD_CONTEXT_COMPACTION_ERROR_CODE,
+            "Hard context limit reached".to_string(),
+        )
+        .data(format!(
+            "The conversation reached its hard context limit and compaction did not complete. {}",
+            Self::safe_auto_compact_error(err)
+        ))
+    }
+
+    pub(crate) fn is_hard_guard_compaction_failure(err: &acp::Error) -> bool {
+        i32::from(err.code) == HARD_CONTEXT_COMPACTION_ERROR_CODE
     }
 
     pub(crate) fn record_compaction_model_sample(&self, emitted_tool_calls: bool) {
@@ -2197,6 +2552,20 @@ impl SessionActor {
                 Ok(())
             }
             Err(e) => {
+                if self
+                    .compaction
+                    .auto_compact_suppressed
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == SUPPRESS_NONE
+                {
+                    let reason = Self::classify_suppress_reason(&Self::acp_error_message(&e));
+                    self.suppress_auto_compaction(
+                        reason,
+                        trigger_info.tokens_used,
+                        trigger_info.context_window,
+                    )
+                    .await;
+                }
                 let retry_state = if self
                     .compaction
                     .auto_compact_suppressed
@@ -2222,7 +2591,7 @@ impl SessionActor {
                     == SUPPRESS_NONE
                 {
                     self.send_xai_notification(XaiSessionUpdate::AutoCompactFailed {
-                        error: String::new(),
+                        error: Self::safe_auto_compact_error(&e),
                     })
                     .await;
                 }
@@ -2395,6 +2764,23 @@ mod inline_auto_compact_flow_tests {
     use xai_grok_paths::AbsPathBuf;
     use xai_grok_workspace::file_system::MockFs;
     use xai_grok_workspace::permission::PermissionHandle;
+
+    fn valid_mock_compaction_summary(mission: &str) -> String {
+        format!(
+            "<summary>\n\
+             ## Mission and constraints\n{mission}\n\n\
+             ## Current plan and governing decisions\nNone\n\n\
+             ## Verified research ledger\nNone\n\n\
+             ## Latest implementation state\nNone\n\n\
+             ## Tests, errors, and blockers\nNone\n\n\
+             ## Active agents and operational state\nNone\n\n\
+             ## Pending work and exact next action\nNone\n\n\
+             ## Critical literals and artifact pointers\nNone\n\n\
+             ## Uncertainties and unresolved conflicts\nNone\n\
+             </summary>"
+        )
+    }
+
     #[derive(Debug)]
     struct DummyTerminal;
     #[async_trait::async_trait]
@@ -2738,10 +3124,12 @@ mod inline_auto_compact_flow_tests {
                 let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
                 let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
                 let actor =
-                    create_test_actor(214_000, 200_000, 85, gateway_tx, persistence_tx).await;
-                let err = api_error_with_context_window(200_000);
+                    create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await;
+                let err = api_error_with_context_window(5_000);
+                actor.compaction.force_compact.store(true, Relaxed);
                 assert!(actor.check_auto_compact_needed().await.is_some());
                 assert!(actor.should_compact_on_error(&err).await);
+                actor.compaction.force_compact.store(true, Relaxed);
                 actor
                     .suppress_auto_compaction(SuppressReason::Other, 1_000, 200_000)
                     .await;
@@ -2754,6 +3142,7 @@ mod inline_auto_compact_flow_tests {
                     Relaxed,
                 );
                 assert!(actor.check_auto_compact_needed().await.is_some());
+                actor.compaction.force_compact.store(true, Relaxed);
                 actor
                     .suppress_auto_compaction(SuppressReason::CreditBlock, 1_000, 200_000)
                     .await;
@@ -2780,6 +3169,7 @@ mod inline_auto_compact_flow_tests {
                     Relaxed,
                 );
                 assert!(actor.check_auto_compact_needed().await.is_some());
+                actor.compaction.force_compact.store(true, Relaxed);
                 actor
                     .suppress_auto_compaction(SuppressReason::Size, 1_000, 200_000)
                     .await;
@@ -2907,6 +3297,7 @@ mod inline_auto_compact_flow_tests {
                     actor.compaction.auto_compact_suppressed.load(Relaxed),
                     SUPPRESS_AUTH
                 );
+                actor.compaction.force_compact.store(true, Relaxed);
                 assert!(actor.check_auto_compact_needed().await.is_none());
                 actor.clear_auth_compact_suppression();
                 assert_eq!(
@@ -2961,6 +3352,7 @@ mod inline_auto_compact_flow_tests {
                     actor.compaction.auto_compact_suppressed.load(Relaxed),
                     SUPPRESS_AUTH
                 );
+                actor.compaction.force_compact.store(true, Relaxed);
                 assert!(
                     actor.check_auto_compact_needed().await.is_none(),
                     "auth suppress must block pre-sampling compact"
@@ -2995,10 +3387,19 @@ mod inline_auto_compact_flow_tests {
                 let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
                 let actor =
                     create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await;
-                let err = acp::Error::internal_error()
-                    .data("compact failed: API error (status 401 Unauthorized)");
+                let provider_detail =
+                    "https://provider.invalid/v1/messages secret-provider-response";
+                let err = acp::Error::internal_error().data(format!(
+                    "compact failed: API error (status 401 Unauthorized): {provider_detail}"
+                ));
                 let out = actor.surface_compact_auth_failure(err).await;
                 assert_eq!(out.code, acp::Error::auth_required().code);
+                assert!(!out.to_string().contains(provider_detail));
+                assert!(
+                    !out.data
+                        .as_ref()
+                        .is_some_and(|data| data.to_string().contains(provider_detail))
+                );
                 let mut saw_retry_auth = false;
                 while let Ok(msg) = persistence_rx.try_recv() {
                     if let PersistenceMsg::Update(SessionUpdate::Xai(notif)) = msg
@@ -3010,10 +3411,11 @@ mod inline_auto_compact_flow_tests {
                         ) = &notif.update
                     {
                         assert_eq!(error_type, "auth");
-                        assert!(
-                            message.contains("Unauthorized (401)") || message.contains("401"),
-                            "message={message}"
+                        assert_eq!(
+                            message,
+                            "Compaction authentication failed. Reconnect the account and retry."
                         );
+                        assert!(!message.contains(provider_detail));
                         saw_retry_auth = true;
                     }
                 }
@@ -3065,7 +3467,7 @@ mod inline_auto_compact_flow_tests {
                 let schema = notification_for(SuppressReason::Schema).await;
                 assert!(schema.contains("can't be summarized"), "schema: {schema}");
                 let other = notification_for(SuppressReason::Other).await;
-                assert!(other.contains("/new"), "other: {other}");
+                assert!(other.contains("next turn"), "other: {other}");
             })
             .await;
     }
@@ -3168,9 +3570,9 @@ mod inline_auto_compact_flow_tests {
                                 },
                             ) => {
                                 assert_eq!(error_type, "auth");
-                                assert!(
-                                    message.contains("Unauthorized") || message.contains("401"),
-                                    "message={message}"
+                                assert_eq!(
+                                    message,
+                                    "Compaction authentication failed. Reconnect the account and retry."
                                 );
                                 saw_retry_auth = true;
                             }
@@ -3255,9 +3657,9 @@ mod inline_auto_compact_flow_tests {
                         ) = &notif.update
                     {
                         assert_eq!(error_type, "auth");
-                        assert!(
-                            message.contains("Unauthorized") || message.contains("401"),
-                            "message={message}"
+                        assert_eq!(
+                            message,
+                            "Compaction authentication failed. Reconnect the account and retry."
                         );
                         saw_retry_auth = true;
                     }
@@ -3391,7 +3793,12 @@ mod inline_auto_compact_flow_tests {
                     ConversationItem::system("sys"),
                     ConversationItem::user("hello"),
                 ]);
-                let result = actor.run_compact(None).await;
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    actor.run_compact(None),
+                )
+                .await
+                .expect("first compaction must finish within the test deadline");
                 assert!(result.is_err(), "mock 400 must fail the compaction");
                 assert_eq!(
                     actor.compaction.auto_compact_suppressed.load(Relaxed),
@@ -3414,6 +3821,43 @@ mod inline_auto_compact_flow_tests {
             })
             .await;
     }
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_preparation_failure_is_suppressed_instead_of_retriggered() {
+        use crate::session::compaction_config::{SUPPRESS_NONE, SUPPRESS_TURN};
+        use std::sync::atomic::Ordering::Relaxed;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+                let actor = Arc::new(
+                    create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await,
+                );
+                actor.chat_state_handle.replace_conversation(Vec::new());
+                assert_eq!(
+                    actor.compaction.auto_compact_suppressed.load(Relaxed),
+                    SUPPRESS_NONE
+                );
+                actor
+                    .run_compact_only(AutoCompactTriggerInfo {
+                        tokens_used: 180_000,
+                        context_window: 200_000,
+                        percentage: 90,
+                    })
+                    .await
+                    .expect_err("empty history must fail before sampling");
+                assert_eq!(
+                    actor.compaction.auto_compact_suppressed.load(Relaxed),
+                    SUPPRESS_TURN,
+                    "preparation errors must not leave the boundary immediately retryable"
+                );
+                assert_eq!(
+                    actor.compaction.prefire.boundary_state(),
+                    crate::session::compaction_config::CompactionBoundaryState::Suppressed
+                );
+            })
+            .await;
+    }
     /// A forked session whose whole-transcript inherited prefix alone exceeds
     /// the auto-compact threshold releases the prefix on compaction (so the
     /// conversation can actually shrink below the threshold) and keeps the
@@ -3427,7 +3871,18 @@ mod inline_auto_compact_flow_tests {
         local
             .run_until(async {
                 let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
-                let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+                let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+                tokio::task::spawn_local(async move {
+                    while let Some(message) = persistence_rx.recv().await {
+                        if let PersistenceMsg::CompactionCheckpointDurablyAndAck {
+                            respond_to,
+                            ..
+                        } = message
+                        {
+                            let _ = respond_to.send(Ok(()));
+                        }
+                    }
+                });
                 let filler = "x".repeat(8_000);
                 let mut conv = vec![ConversationItem::system("small system prompt")];
                 for i in 0..9 {
@@ -3440,7 +3895,9 @@ mod inline_auto_compact_flow_tests {
                 actor.startup_hints.inherited_prefix_len = Some(prefix_len);
                 let actor = Arc::new(actor);
                 let server = MockInferenceServer::start().await.unwrap();
-                server.set_response("Summary of prior work. ".repeat(30));
+                server.set_response(valid_mock_compaction_summary(
+                    &"Summary of prior work. ".repeat(30),
+                ));
                 let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
                 cfg.base_url = server.url();
                 actor.chat_state_handle.update_sampling_config(cfg);
@@ -3451,7 +3908,12 @@ mod inline_auto_compact_flow_tests {
                     before > threshold_tokens,
                     "seed must exceed threshold: {before} <= {threshold_tokens}"
                 );
-                let result = actor.run_compact(None).await;
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    actor.run_compact(None),
+                )
+                .await
+                .expect("first compaction must finish within the test deadline");
                 assert!(result.is_ok(), "compaction should succeed: {result:?}");
                 assert!(
                     actor.compaction.prefix_released.load(Relaxed),
@@ -3471,7 +3933,20 @@ mod inline_auto_compact_flow_tests {
                     SUPPRESS_NONE,
                     "a shrunk conversation must not suppress AUTO"
                 );
-                let result = actor.run_compact(None).await;
+                actor
+                    .chat_state_handle
+                    .push_user_message(ConversationItem::user(
+                        "follow-up after the first compaction",
+                    ));
+                server.set_response(valid_mock_compaction_summary(
+                    &"Second-pass summary after additional conversation. ".repeat(5),
+                ));
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    actor.run_compact(None),
+                )
+                .await
+                .expect("second compaction must finish within the test deadline");
                 assert!(
                     result.is_ok(),
                     "second compaction should succeed: {result:?}"
@@ -3488,15 +3963,11 @@ mod inline_auto_compact_flow_tests {
             })
             .await;
     }
-    /// When even the released (summarized) history still exceeds the threshold
-    /// -- the pathological case where the system prompt alone is over budget --
-    /// a forked session sets sticky suppression (WITHOUT a user-facing failure
-    /// event) instead of clearing it, so AUTO is not immediately re-armed while the
-    /// compaction itself still reports success.
+    /// When the system prompt alone exceeds the route's hard low-water target,
+    /// replacement must fail closed instead of reporting a successful
+    /// compaction that immediately overflows again.
     #[tokio::test(flavor = "current_thread")]
-    async fn forked_release_still_over_threshold_suppresses_auto() {
-        use crate::session::compaction_config::SUPPRESS_STICKY;
-        use std::sync::atomic::Ordering::Relaxed;
+    async fn forked_release_still_over_hard_limit_fails_closed() {
         use xai_grok_test_support::MockInferenceServer;
         let local = tokio::task::LocalSet::new();
         local
@@ -3515,7 +3986,7 @@ mod inline_auto_compact_flow_tests {
                 actor.startup_hints.inherited_prefix_len = Some(prefix_len);
                 let actor = Arc::new(actor);
                 let server = MockInferenceServer::start().await.unwrap();
-                server.set_response("Summary. ".repeat(70));
+                server.set_response(valid_mock_compaction_summary(&"Summary. ".repeat(70)));
                 let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
                 cfg.base_url = server.url();
                 actor.chat_state_handle.update_sampling_config(cfg);
@@ -3526,16 +3997,17 @@ mod inline_auto_compact_flow_tests {
                     before > threshold_tokens,
                     "seed must exceed threshold: {before}"
                 );
-                let result = actor.run_compact(None).await;
-                assert!(result.is_ok(), "compaction should succeed: {result:?}");
+                let error = actor
+                    .run_compact(None)
+                    .await
+                    .expect_err("an oversized replacement must fail closed");
                 assert!(
-                    actor.compaction.prefix_released.load(Relaxed),
-                    "prefix must be released under pressure"
+                    format!("{error:?}").contains("replacement is ineffective"),
+                    "error={error:?}"
                 );
-                assert_eq!(
-                    actor.compaction.auto_compact_suppressed.load(Relaxed),
-                    SUPPRESS_STICKY,
-                    "an over-threshold released history must set sticky suppression"
+                assert!(
+                    actor.chat_state_handle.get_total_tokens().await >= threshold_tokens,
+                    "failed replacement must not claim to have reduced the live history"
                 );
                 let mut saw_failure = false;
                 while let Ok(msg) = persistence_rx.try_recv() {
@@ -3552,7 +4024,7 @@ mod inline_auto_compact_flow_tests {
                 }
                 assert!(
                     !saw_failure,
-                    "successful compaction must not emit AutoCompactFailed"
+                    "manual hard-limit failure must not emit an automatic failure notification"
                 );
             })
             .await;
@@ -3579,6 +4051,16 @@ mod inline_auto_compact_flow_tests {
             SuppressReason::CreditBlock
         );
         assert_eq!(
+            classify("insufficient_quota: account depleted"),
+            SuppressReason::CreditBlock
+        );
+        assert_eq!(
+            classify(
+                "all compaction routes are temporarily unavailable because a usage limit or rate limit was reached"
+            ),
+            SuppressReason::CreditBlock
+        );
+        assert_eq!(
             classify("This model's maximum prompt length is 500000"),
             SuppressReason::Size
         );
@@ -3589,6 +4071,11 @@ mod inline_auto_compact_flow_tests {
         assert_eq!(
             classify("provider error: context_length_exceeded"),
             SuppressReason::Size
+        );
+        assert_eq!(
+            classify("maximum context length limit reached"),
+            SuppressReason::Size,
+            "context overflow must win over the broad quota phrase"
         );
         assert_eq!(
             classify("API error (status 401 Unauthorized)"),
@@ -3602,6 +4089,101 @@ mod inline_auto_compact_flow_tests {
             classify("upstream 500 internal error"),
             SuppressReason::Other
         );
+    }
+    #[test]
+    fn auto_compact_failure_text_is_non_empty_and_does_not_echo_provider_details() {
+        let raw_secret = "provider-body-with-sensitive-detail";
+        let error = acp::Error::internal_error().data(format!(
+            "all compaction routes are unavailable: weekly usage limit reached; {raw_secret}"
+        ));
+        let safe = SessionActor::safe_auto_compact_error(&error);
+        assert!(!safe.is_empty());
+        assert!(safe.contains("out of quota"));
+        assert!(!safe.contains(raw_secret));
+    }
+    #[test]
+    fn hard_context_failure_has_a_terminal_recovery_marker() {
+        let source = acp::Error::internal_error().data("upstream transient detail");
+        let terminal = SessionActor::hard_guard_compaction_failure(&source);
+        assert!(SessionActor::is_hard_guard_compaction_failure(&terminal));
+        assert_ne!(terminal.code, acp::Error::internal_error().code);
+    }
+    #[test]
+    fn small_native_window_clamps_summary_and_leaves_input_room() {
+        let summary = super::compaction_summary_output_tokens(8_192, Some(2_048), 4_096);
+        let (fitted, lossy) = super::compaction_input_budgets(4_096, summary, 512);
+        assert_eq!(summary, 2_048);
+        assert_eq!(fitted, 1_536);
+        assert_eq!(lossy, 1_536);
+        assert!(summary + fitted < 4_096, "prompt reserve must remain");
+    }
+
+    #[test]
+    fn compaction_restores_the_configured_cap_after_normal_turn_shrinks_it() {
+        let mut config = xai_grok_sampler::SamplerConfig {
+            max_completion_tokens: Some(1),
+            ..Default::default()
+        };
+        super::restore_configured_compaction_output_cap(&mut config, Some(8_192));
+
+        assert_eq!(config.max_completion_tokens, Some(8_192));
+        assert_eq!(
+            super::compaction_summary_output_tokens(8_192, config.max_completion_tokens, 128_000,),
+            8_192
+        );
+    }
+
+    #[test]
+    fn native_summary_budget_does_not_reserve_normal_turn_tool_schemas() {
+        let realistic_normal_turn_tool_tokens = 3_500;
+        let summary = super::compaction_summary_output_tokens(8_192, Some(2_048), 4_096);
+        let (fitted, lossy) = super::compaction_input_budgets(4_096, summary, 512);
+
+        assert!(realistic_normal_turn_tool_tokens > fitted);
+        assert_eq!((fitted, lossy), (1_536, 1_536));
+    }
+
+    #[test]
+    fn large_runtime_prompt_reduces_input_instead_of_overflowing_the_request() {
+        let prompt = "x".repeat(160_000);
+        let prompt_tokens = super::compaction_prompt_reserve_tokens(Some(&prompt), false, None);
+        let (fitted, _lossy) = super::compaction_input_budgets(128_000, 8_192, prompt_tokens);
+
+        assert!(prompt_tokens >= 40_000);
+        assert_eq!(fitted, 128_000 - (8_192 + prompt_tokens));
+    }
+
+    #[test]
+    fn native_replacement_target_stays_below_the_next_turn_hard_guard() {
+        let target = super::post_compaction_low_water_target(48_000, 4_096, 1_024, 512);
+        assert_eq!(target, 2_559);
+        assert_eq!(super::post_compaction_tool_tokens(false, 3_500), 0);
+        assert_eq!(super::post_compaction_tool_tokens(true, 3_500), 3_500);
+    }
+
+    #[test]
+    fn mixed_http_and_native_replacement_constraints_do_not_mix_overheads() {
+        let history_tokens = 2_000;
+        let normal_tool_tokens = 3_500;
+        let native_target = super::post_compaction_low_water_target(48_000, 4_096, 1_024, 512);
+        let http_target = super::post_compaction_low_water_target(48_000, 128_000, 8_192, 8_192);
+
+        let native_input =
+            history_tokens + super::post_compaction_tool_tokens(false, normal_tool_tokens);
+        let http_input =
+            history_tokens + super::post_compaction_tool_tokens(true, normal_tool_tokens);
+        assert!(native_input <= native_target);
+        assert!(http_input <= http_target);
+    }
+
+    #[test]
+    fn small_http_route_without_tool_capability_has_no_schema_overhead() {
+        let target = super::post_compaction_low_water_target(48_000, 16_384, 4_096, 2_048);
+        let history_tokens = 8_000;
+        let input = history_tokens + super::post_compaction_tool_tokens(false, 3_500);
+
+        assert_eq!(target, 10_239);
+        assert!(input <= target);
     }
     /// `SuppressReason::as_str` is the stable telemetry wire value — BQ/OTLP and
     /// dashboards key off these exact strings. Lock them so a rename can't break monitoring.

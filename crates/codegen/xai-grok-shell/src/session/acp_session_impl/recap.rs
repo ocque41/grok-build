@@ -5,6 +5,110 @@ use super::*;
 
 use crate::remote::DEFAULT_CONTEXT_WINDOW;
 
+/// One healthy inference route that may serve the recap side-call.
+///
+/// Keep this type private and deliberately avoid `Debug`: `SamplingConfig`
+/// carries the route credential.
+struct RecapRoute {
+    route_id: String,
+    config: SamplingConfig,
+    is_fallback: bool,
+}
+
+/// Metadata for the exact request most recently sent to a recap route.
+///
+/// The persistence schema predates account routing, so the route ID itself is
+/// process-local only. All on-disk fields (`model`, request IDs, timestamp, and
+/// request items) come from this final attempted request.
+struct RecapAttempt {
+    route_id: String,
+    is_fallback: bool,
+    model: String,
+    items: Vec<ConversationItem>,
+    x_grok_req_id: String,
+    x_grok_conv_id: String,
+    started_at: String,
+}
+
+impl RecapAttempt {
+    fn new(route: &RecapRoute, items: &[ConversationItem]) -> Self {
+        Self {
+            route_id: route.route_id.clone(),
+            is_fallback: route.is_fallback,
+            model: route.config.model.clone(),
+            items: items.to_vec(),
+            x_grok_req_id: format!("xai-recap-{}", uuid::Uuid::new_v4()),
+            x_grok_conv_id: format!("recap-{}", uuid::Uuid::new_v4()),
+            started_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    /// Build the tool-free side-call from the same values persisted later.
+    fn request(&self, parent_session_id: &str) -> ConversationRequest {
+        ConversationRequest {
+            items: self.items.clone(),
+            tools: vec![],
+            hosted_tools: vec![],
+            tool_choice: None,
+            model: Some(self.model.clone()),
+            temperature: None,
+            x_grok_conv_id: Some(self.x_grok_conv_id.clone()),
+            x_grok_req_id: Some(self.x_grok_req_id.clone()),
+            x_grok_session_id: Some(parent_session_id.to_owned()),
+            x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
+            prompt_cache_key: Some(parent_session_id.to_owned()),
+            ..Default::default()
+        }
+    }
+}
+
+fn recap_context_window(routes: &[RecapRoute]) -> u64 {
+    routes
+        .iter()
+        .map(|route| {
+            let configured = if route.config.context_window == 0 {
+                DEFAULT_CONTEXT_WINDOW
+            } else {
+                route.config.context_window
+            };
+            if route.config.transport
+                == xai_grok_sampling_types::InferenceTransport::AppleFoundationModels
+            {
+                // Current Apple Foundation Models expose a 4K window. Keep the
+                // native route safe even if a custom account lacks catalog
+                // metadata and inherited the primary route's larger window.
+                configured.min(4_096)
+            } else {
+                configured
+            }
+        })
+        .min()
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+}
+
+fn recap_must_strip_reasoning(routes: &[RecapRoute]) -> bool {
+    routes
+        .iter()
+        .any(|route| route.config.api_backend == xai_grok_sampling_types::ApiBackend::Messages)
+}
+
+fn prepare_recap_route_config(
+    mut config: SamplingConfig,
+    idle_timeout: std::time::Duration,
+) -> SamplingConfig {
+    // Account fallback owns the route-level retry. A private auxiliary sampler
+    // must return a quota/rate error promptly so the next healthy route can run.
+    config.max_retries = Some(1);
+    config.idle_timeout_secs = Some(idle_timeout.as_secs());
+    config.doom_loop_recovery = None;
+    // `reconstruct_full_config` derives this cap from the untrimmed session
+    // usage. At the context boundary it may be `1`, even though the recap
+    // request was just trimmed to a safe input budget. Leave the auxiliary
+    // output cap unset so proxy-injected reasoning budgets remain valid.
+    config.max_completion_tokens = None;
+    config
+}
+
 impl SessionActor {
     /// Handle a /btw side question — single-turn model call using the
     /// parent session's full context.
@@ -192,101 +296,202 @@ impl SessionActor {
             return;
         }
         self.recap_in_flight.set(true);
-        // Clear in-flight on every exit. Advance watermark only on success/suppress
-        // (not on failure/empty/cancel) so auto can retry later for this turn if needed.
+        // Clear in-flight on every exit. Automatic failures advance the
+        // watermark for this main turn so the idle timer cannot issue the same
+        // full-context request hundreds of times against an unavailable
+        // account. A later main turn is still eligible, and manual `/recap`
+        // remains retryable at any time.
         let clear_in_flight = || self.recap_in_flight.set(false);
 
-        let sampling_client = match self.prepare_chat_completion(false).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "recap: failed to prepare sampling client");
-                clear_in_flight();
-                // A manual `/recap` shows a loading spinner; clear it on failure.
-                if !auto {
-                    self.emit_recap_unavailable().await;
-                }
-                return;
+        // Rebuild the primary route after refreshing session credentials. Recap
+        // uses a private sampler actor for every transport, including native
+        // Apple Foundation Models; no `native://` URL reaches the HTTP client.
+        self.refresh_token_if_expired().await;
+        let primary_config = self.reconstruct_full_config().await;
+        let route_plan = crate::accounts::AccountManager::load()
+            .map(|manager| {
+                manager.runtime_route_plan(
+                    &primary_config.base_url,
+                    &primary_config.model,
+                    primary_config.api_key.as_deref(),
+                )
+            })
+            .unwrap_or_else(|_| crate::accounts::RuntimeRoutePlan {
+                primary: None,
+                primary_key: crate::accounts::secret_free_primary_key(
+                    &primary_config.base_url,
+                    &primary_config.model,
+                ),
+                start_with_primary: true,
+                fallback_routes: Vec::new(),
+            });
+        if route_plan.is_exhausted() {
+            tracing::warn!(auto, "recap: no healthy model route is currently available");
+            if auto {
+                self.last_recap_main_turn.set(main_turns);
             }
-        };
+            clear_in_flight();
+            if !auto {
+                self.emit_recap_unavailable().await;
+            }
+            return;
+        }
+
+        let primary_key = route_plan.primary_key.clone();
+        let mut routes = Vec::new();
+        if route_plan.start_with_primary {
+            routes.push(RecapRoute {
+                route_id: route_plan
+                    .primary
+                    .as_ref()
+                    .map_or_else(|| primary_key.clone(), |route| route.route_id.clone()),
+                config: prepare_recap_route_config(primary_config, self.inference_idle_timeout),
+                is_fallback: false,
+            });
+        }
+        for route in route_plan.fallback_routes {
+            // The planner filtered cooldowns already, but route health is
+            // process-global and may change while the async configs are built.
+            if !crate::accounts::route_is_available(&route.route_id) {
+                continue;
+            }
+            let config = self.stable_sampler_config_for_account_route(&route).await;
+            routes.push(RecapRoute {
+                route_id: route.route_id,
+                config: prepare_recap_route_config(config, self.inference_idle_timeout),
+                is_fallback: true,
+            });
+        }
+        if routes.is_empty() {
+            tracing::warn!(
+                auto,
+                "recap: all planned model routes entered cooldown before sampling"
+            );
+            if auto {
+                self.last_recap_main_turn.set(main_turns);
+            }
+            clear_in_flight();
+            if !auto {
+                self.emit_recap_unavailable().await;
+            }
+            return;
+        }
 
         let tag = self.reminder_wrapper_tag();
-        // Strip reasoning ONLY on the Anthropic Messages backend (it rejects
-        // thinking blocks without a `thinking` config). Every other backend
-        // keeps reasoning verbatim so the prefix matches the last turn and the
-        // provider's prefix KV cache stays warm. Mirrors compaction's
-        // `summary_strips_reasoning`.
-        let strip_reasoning =
-            sampling_client.api_backend() == crate::sampling::ApiBackend::Messages;
-
-        // Budget off the recap model's context window (today the session model).
-        // One read serves both the window and the model.
-        let sampling_config = self.chat_state_handle.get_sampling_config().await;
-        let context_window = sampling_config
-            .as_ref()
-            .map(|c| c.context_window.get())
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        // A single request shape must remain valid on every candidate. Use the
+        // smallest route window and strip reasoning if any candidate speaks the
+        // strict Anthropic Messages protocol.
+        let strip_reasoning = recap_must_strip_reasoning(&routes);
+        let context_window = recap_context_window(&routes);
         let items =
             session_recap::budget_recap_items(conversation, tag, strip_reasoning, context_window);
 
-        let model = sampling_config.map(|c| c.model).unwrap_or_default();
+        // Leave BOTH temperature and max_output_tokens unset: a proxy may
+        // inject a thinking budget, and a recap-level token cap below that
+        // budget can produce an empty answer.
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sampler = xai_grok_sampler::SamplerActor::spawn(
+            routes[0].config.clone(),
+            xai_grok_sampler::RetryPolicy {
+                max_retries: 1,
+                rate_limit_retry_threshold: 1,
+                retry_only_before_output: true,
+            },
+            event_tx,
+        );
+        let parent_session_id = self.session_info.id.to_string();
+        let mut successful_attempt = None;
+        let mut final_failure = None;
 
-        // Leave BOTH temperature and max_output_tokens unset: the cli-chat-proxy
-        // layer may inject a `thinking` budget for thinking-enabled models
-        // (which also forces temperature == 1), and a small max_output_tokens
-        // below that budget makes the call error or return empty — silently
-        // dropping the recap. The recap instruction keeps the body to
-        // ~25–40 words, and `clean_recap_text` caps it at a generous
-        // RECAP_MAX_CHARS safety net, so an explicit token cap isn't needed.
-        let started_at = chrono::Utc::now().to_rfc3339();
-        let x_grok_conv_id = format!("recap-{}", uuid::Uuid::new_v4());
-        let x_grok_req_id = format!("xai-recap-{}", uuid::Uuid::new_v4());
-        // Clone the exact request items for the on-disk artifact (recap never
-        // mutates conversation state, so this file is the only durable record).
-        let chat_history_for_artifact = items.clone();
-        // Main-turn tool specs: tools serialize into the cached token prefix.
-        let tool_defs = self.prepare_tool_definitions().await;
-        let tools = self.turn_base_tool_specs(&tool_defs);
-        // Mirror the main turn's hosted tools so a recap can't search past the active cutoff.
-        let hosted_tools = self.hosted_tools_for_turn();
-        let request = ConversationRequest {
-            items,
-            tools,
-            hosted_tools,
-            model: Some(model.clone()),
-            temperature: None,
-            x_grok_conv_id: Some(x_grok_conv_id.clone()),
-            x_grok_req_id: Some(x_grok_req_id.clone()),
-            x_grok_session_id: Some(self.session_info.id.to_string()),
-            x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
-            prompt_cache_key: Some(self.session_info.id.to_string()),
-            ..Default::default()
-        };
+        for (route_index, route) in routes.iter().enumerate() {
+            if self.recap_was_cancelled(recap_epoch) {
+                break;
+            }
+            if !crate::accounts::route_is_available(&route.route_id) {
+                continue;
+            }
+            sampler.update_config(route.config.clone());
+            let attempt = RecapAttempt::new(route, &items);
+            let request = attempt.request(&parent_session_id);
+            match sampler
+                .submit_and_collect(xai_grok_sampler::RequestId::random(), request)
+                .await
+            {
+                Ok((response, _metrics)) => {
+                    successful_attempt = Some((response, attempt));
+                    break;
+                }
+                Err(error) => {
+                    let info = xai_grok_sampler::SamplingErrorInfo::from(&error);
+                    let failover_reason = crate::fallback::runtime_failover_reason(&info);
+                    // Do not write provider response bodies into the general
+                    // session log. The exact final error remains in the manual
+                    // diagnostic artifact below.
+                    tracing::warn!(
+                        auto,
+                        route_index,
+                        route_kind = if route.is_fallback {
+                            "fallback"
+                        } else {
+                            "primary"
+                        },
+                        error_kind = info.kind.as_str(),
+                        status_code = ?info.status_code,
+                        failover_reason = ?failover_reason.map(|reason| reason.as_str()),
+                        "recap: model route failed"
+                    );
+                    let error_text = error.to_string();
+                    final_failure = Some((attempt, error_text));
+                    if let Some(reason) = failover_reason {
+                        crate::accounts::mark_route_cooldown(
+                            &route.route_id,
+                            reason.as_str(),
+                            info.retry_after_secs,
+                        );
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
 
-        let response = match sampling_client.conversation_collect(request).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, "recap: model call failed");
-                self.persist_recap_request_artifact(
-                    chat_history_for_artifact,
-                    &model,
-                    auto,
-                    strip_reasoning,
-                    tag,
-                    &x_grok_req_id,
-                    &x_grok_conv_id,
-                    started_at,
-                    None,
-                    None,
-                    Some(&e.to_string()),
-                );
+        let (response, final_attempt) = match successful_attempt {
+            Some(success) => success,
+            None => {
+                if let Some((attempt, error)) = final_failure {
+                    self.persist_recap_request_artifact(
+                        attempt.items,
+                        &attempt.model,
+                        auto,
+                        strip_reasoning,
+                        tag,
+                        &attempt.x_grok_req_id,
+                        &attempt.x_grok_conv_id,
+                        attempt.started_at,
+                        None,
+                        None,
+                        Some(&error),
+                    );
+                }
+                if self.recap_was_cancelled(recap_epoch) {
+                    self.drop_recap_after_cancel(auto).await;
+                    return;
+                }
+                if auto {
+                    self.last_recap_main_turn.set(main_turns);
+                }
                 clear_in_flight();
-                // A manual `/recap` shows a loading spinner; clear it on failure.
                 if !auto {
                     self.emit_recap_unavailable().await;
                 }
                 return;
             }
         };
+        let chat_history_for_artifact = final_attempt.items.clone();
+        let model = final_attempt.model.clone();
+        let x_grok_req_id = final_attempt.x_grok_req_id.clone();
+        let x_grok_conv_id = final_attempt.x_grok_conv_id.clone();
+        let started_at = final_attempt.started_at.clone();
 
         let raw_response = response.assistant_text();
         let summary = session_recap::clean_recap_text(&raw_response);
@@ -305,12 +510,18 @@ impl SessionActor {
                 Some(raw_response.as_str()).filter(|s| !s.is_empty()),
                 Some("empty summary after clean_recap_text"),
             );
+            if auto {
+                self.last_recap_main_turn.set(main_turns);
+            }
             clear_in_flight();
             // A manual `/recap` shows a loading spinner; clear it when empty.
             if !auto {
                 self.emit_recap_unavailable().await;
             }
             return;
+        }
+        if final_attempt.is_fallback {
+            crate::accounts::mark_route_success(&primary_key, &final_attempt.route_id);
         }
 
         // New prompt while generating: keep artifact, skip display, leave watermark.
@@ -449,6 +660,19 @@ impl SessionActor {
     ) {
         use crate::extensions::notification::RecapRequestFile;
         use crate::session::persistence::PersistenceMsg;
+
+        // Automatic recaps may carry nearly the whole conversation. Persisting
+        // every idle diagnostic by default caused one failed session to write
+        // hundreds of identical files. Manual diagnostics remain available;
+        // raw automatic capture is an explicit privacy/storage opt-in.
+        if auto && std::env::var("BANDICOT_CAPTURE_RAW_RECAP").as_deref() != Ok("1") {
+            tracing::debug!(
+                session_id = %self.session_info.id.0,
+                "raw automatic recap capture disabled; set \
+                 BANDICOT_CAPTURE_RAW_RECAP=1 to opt in"
+            );
+            return;
+        }
 
         let artifact = RecapRequestFile {
             schema_version: 1,
@@ -687,5 +911,135 @@ impl SessionActor {
             "prompt suggest: response"
         );
         suggestion
+    }
+}
+
+#[cfg(test)]
+mod recap_route_tests {
+    use super::*;
+
+    fn route(
+        id: &str,
+        model: &str,
+        context_window: u64,
+        api_backend: xai_grok_sampling_types::ApiBackend,
+    ) -> RecapRoute {
+        RecapRoute {
+            route_id: id.to_owned(),
+            config: SamplingConfig {
+                model: model.to_owned(),
+                context_window,
+                api_backend,
+                ..Default::default()
+            },
+            is_fallback: id != "primary",
+        }
+    }
+
+    #[test]
+    fn mixed_routes_use_smallest_known_context_window() {
+        let routes = vec![
+            route(
+                "primary",
+                "large",
+                256_000,
+                xai_grok_sampling_types::ApiBackend::Responses,
+            ),
+            route(
+                "fallback",
+                "small",
+                4_096,
+                xai_grok_sampling_types::ApiBackend::ChatCompletions,
+            ),
+        ];
+        assert_eq!(recap_context_window(&routes), 4_096);
+    }
+
+    #[test]
+    fn unknown_context_window_uses_conservative_default() {
+        let routes = vec![route(
+            "primary",
+            "unknown",
+            0,
+            xai_grok_sampling_types::ApiBackend::ChatCompletions,
+        )];
+        assert_eq!(recap_context_window(&routes), DEFAULT_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn native_apple_route_never_budgets_above_current_native_window() {
+        let mut apple = route(
+            "fallback",
+            "apple-foundation-models",
+            256_000,
+            xai_grok_sampling_types::ApiBackend::ChatCompletions,
+        );
+        apple.config.transport = xai_grok_sampling_types::InferenceTransport::AppleFoundationModels;
+        assert_eq!(recap_context_window(&[apple]), 4_096);
+    }
+
+    #[test]
+    fn any_messages_route_requires_shared_reasoning_strip() {
+        let routes = vec![
+            route(
+                "primary",
+                "responses",
+                256_000,
+                xai_grok_sampling_types::ApiBackend::Responses,
+            ),
+            route(
+                "fallback",
+                "messages",
+                200_000,
+                xai_grok_sampling_types::ApiBackend::Messages,
+            ),
+        ];
+        assert!(recap_must_strip_reasoning(&routes));
+    }
+
+    #[test]
+    fn recap_attempt_request_is_tool_free_and_metadata_matches() {
+        let route = route(
+            "fallback",
+            "fallback-model",
+            128_000,
+            xai_grok_sampling_types::ApiBackend::Responses,
+        );
+        let items = vec![ConversationItem::user("summarize this")];
+        let attempt = RecapAttempt::new(&route, &items);
+        let request = attempt.request("parent-session");
+
+        assert!(request.tools.is_empty());
+        assert!(request.hosted_tools.is_empty());
+        assert!(request.tool_choice.is_none());
+        assert_eq!(request.model.as_deref(), Some(attempt.model.as_str()));
+        assert_eq!(
+            request.x_grok_req_id.as_deref(),
+            Some(attempt.x_grok_req_id.as_str())
+        );
+        assert_eq!(
+            request.x_grok_conv_id.as_deref(),
+            Some(attempt.x_grok_conv_id.as_str())
+        );
+        assert_eq!(
+            serde_json::to_value(&request.items).unwrap(),
+            serde_json::to_value(&attempt.items).unwrap()
+        );
+    }
+
+    #[test]
+    fn recap_route_config_escalates_throttling_without_nested_retries() {
+        let config = prepare_recap_route_config(
+            SamplingConfig {
+                max_retries: Some(15),
+                doom_loop_recovery: Some(Default::default()),
+                ..Default::default()
+            },
+            std::time::Duration::from_secs(9),
+        );
+        assert_eq!(config.max_retries, Some(1));
+        assert_eq!(config.idle_timeout_secs, Some(9));
+        assert!(config.max_completion_tokens.is_none());
+        assert!(config.doom_loop_recovery.is_none());
     }
 }

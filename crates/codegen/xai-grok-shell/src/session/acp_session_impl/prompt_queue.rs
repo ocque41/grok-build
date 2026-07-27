@@ -57,6 +57,7 @@ impl SessionActor {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
+        let prompt_history_text = Self::redact_sensitive_prompt_text(&raw_prompt_text);
 
         let origin = crate::session::PromptOrigin::from_prompt_id(&prompt_id);
 
@@ -67,7 +68,9 @@ impl SessionActor {
         }
 
         // Don't write synthetic auto-wake prompts to prompt history.
-        if !origin.is_synthetic() && !raw_prompt_text.is_empty() && !self.startup_hints.is_subagent
+        if !origin.is_synthetic()
+            && !prompt_history_text.is_empty()
+            && !self.startup_hints.is_subagent
         {
             let cwd = self.session_info.cwd.clone();
             let session_id = self.session_info.id.to_string();
@@ -76,7 +79,7 @@ impl SessionActor {
             let entry = crate::session::prompt_history::PromptEntry {
                 timestamp: chrono::Utc::now(),
                 session_id,
-                prompt: raw_prompt_text,
+                prompt: prompt_history_text,
                 is_bash,
             };
             crate::session::prompt_history::append_prompt_async(cwd, entry).await;
@@ -291,7 +294,7 @@ impl SessionActor {
     /// text — must show the compact form, not the raw expansion. Falls back to
     /// the joined block text when no `displayText` is present.
     pub(super) fn queue_text_from_blocks(blocks: &[acp::ContentBlock]) -> String {
-        if let Some(display) = blocks.iter().find_map(|block| {
+        let text = if let Some(display) = blocks.iter().find_map(|block| {
             let acp::ContentBlock::Text(t) = block else {
                 return None;
             };
@@ -303,20 +306,40 @@ impl SessionActor {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         }) {
-            return display;
+            display
+        } else {
+            blocks
+                .iter()
+                .filter_map(|block| {
+                    if let acp::ContentBlock::Text(t) = block {
+                        Some(t.text.trim())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        Self::redact_sensitive_prompt_text(&text)
+    }
+
+    /// Remove credentials from user-visible queue state and durable prompt
+    /// history while leaving the in-memory command blocks untouched for
+    /// execution.
+    pub(super) fn redact_sensitive_prompt_text(text: &str) -> String {
+        let mut words = text.split_whitespace();
+        let is_connect_add = words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("/connect"))
+            && words
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("add"));
+        if is_connect_add {
+            "/connect add <credentials redacted>".to_owned()
+        } else {
+            text.to_owned()
         }
-        blocks
-            .iter()
-            .filter_map(|block| {
-                if let acp::ContentBlock::Text(t) = block {
-                    Some(t.text.trim())
-                } else {
-                    None
-                }
-            })
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n")
     }
 
     /// Project the user-visible (queued, not-yet-running) prompts into the

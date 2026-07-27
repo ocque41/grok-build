@@ -14,6 +14,90 @@ pub use xai_chat_state::compaction_utils::{
     extract_messages_since_last_user, extract_real_user_queries, is_synthetic_extracted_query,
 };
 use xai_grok_sampler::SamplerConfig as SamplingConfig;
+
+/// Run compaction through the sampler actor for native transports.
+///
+/// Direct [`OaiCompatClient`] calls only know the HTTP backends. Normal turns
+/// route Apple Foundation Models through the sampler actor, so compaction must
+/// do the same instead of trying to send `native://...` through `reqwest`.
+async fn generate_native_session_compact(
+    chat_history: Vec<ConversationItem>,
+    tools: Vec<ToolSpec>,
+    hosted_tools: Vec<HostedTool>,
+    session_id: &acp::SessionId,
+    sampling_config: &SamplingConfig,
+    idle_timeout: std::time::Duration,
+    wall_clock_budget_secs: u64,
+    tool_choice: ConversationToolChoice,
+) -> Result<CompactOutput, CompactFailure> {
+    let mut config = sampling_config.clone();
+    config.idle_timeout_secs = Some(idle_timeout.as_secs());
+    // The shared full-replace engine owns the three-attempt retry budget. A
+    // private sampler attempt must return promptly instead of nesting another
+    // long transport retry loop.
+    config.max_retries = Some(1);
+    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = xai_grok_sampler::SamplerActor::spawn(
+        config,
+        xai_grok_sampler::RetryPolicy {
+            max_retries: 1,
+            rate_limit_retry_threshold: 1,
+            retry_only_before_output: true,
+        },
+        event_tx,
+    );
+    let request = ConversationRequest {
+        items: chat_history,
+        tool_choice: (!tools.is_empty()).then_some(tool_choice),
+        tools,
+        hosted_tools,
+        model: Some(sampling_config.model.clone()),
+        temperature: Some(1.0),
+        x_grok_conv_id: Some(session_id.to_string()),
+        x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
+        x_grok_session_id: Some(session_id.to_string()),
+        x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
+        ..Default::default()
+    };
+    let collect = handle.submit_and_collect(xai_grok_sampler::RequestId::random(), request);
+    let sampled = if wall_clock_budget_secs == 0 {
+        collect.await
+    } else {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(wall_clock_budget_secs),
+            collect,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                return Err(CompactFailure::Transient(
+                    acp::Error::internal_error().data(format!(
+                        "compact failed: exceeded wall-clock budget \
+                         {wall_clock_budget_secs}s (runaway generation)"
+                    )),
+                ));
+            }
+        }
+    };
+    let (response, metrics) = sampled.map_err(classify_sampling_error)?;
+    let stop_reason = response
+        .stop_reason
+        .map(|reason| reason.as_str().to_owned());
+    let truncated = matches!(
+        response.stop_reason,
+        Some(xai_grok_sampling_types::StopReason::Length)
+    );
+    Ok(CompactOutput {
+        content: response.assistant_text(),
+        stop_reason,
+        truncated,
+        ttft_ms: metrics.time_to_first_token_ms,
+        stream_ms: Some(metrics.time_to_last_byte_ms),
+        delta_count: u64::from(metrics.chunk_count),
+        itl_max_ms: metrics.itl_max_ms,
+    })
+}
 /// Short, self-narrating compaction prompt used by the short-prompt harness only.
 /// Frames the call as "summarize for a successor assistant who only sees
 /// the user's original query plus this summary." Wrapped in
@@ -45,23 +129,42 @@ pub(crate) enum CompactFailure {
     /// Failure may resolve on retry. The caller follows its existing
     /// N-attempt + backoff loop.
     Transient(acp::Error),
+    /// The active account/model route is throttled or out of quota. Retrying
+    /// the same route is wasteful when `/connect` has a healthy fallback.
+    Failover {
+        error: acp::Error,
+        reason: crate::fallback::FailoverReason,
+        retry_after_secs: Option<u64>,
+    },
 }
 pub(crate) use xai_grok_sampling_types::is_context_length_error;
 /// Classify an upstream `SamplingError` for the compaction retry loop.
 ///
-/// `Auth`, `InvalidConfiguration`, `Serialization` and
-/// `IdleTimeout` are all deterministic by construction (re-issuing the same
-/// request cannot change the outcome — auth state, config, payload shape,
-/// and stuck-model conditions all persist). 4xx API responses other than
+/// `Auth`, `InvalidConfiguration`, and `Serialization` are deterministic by
+/// construction (re-issuing the same request cannot change the outcome —
+/// auth state, config, and payload shape persist). Idle timeouts can be a
+/// transient provider stall, matching the HTTP compaction paths. 4xx API responses other than
 /// 408 (timeout) and 429 (rate limit) are likewise deterministic. Network
 /// transport errors, stream-level blips, and 5xx responses are transient.
 fn classify_sampling_error(err: SamplingError) -> CompactFailure {
     let acp_err = acp::Error::internal_error().data(format!("compact failed: {err}"));
+    if let Some(reason) = crate::fallback::classify_sampling_error(&err, false).filter(|reason| {
+        matches!(
+            reason,
+            crate::fallback::FailoverReason::RateLimited
+                | crate::fallback::FailoverReason::QuotaExhausted
+        )
+    }) {
+        return CompactFailure::Failover {
+            error: acp_err,
+            reason,
+            retry_after_secs: err.retry_after(),
+        };
+    }
     let deterministic = match &err {
         SamplingError::Auth(_)
         | SamplingError::InvalidConfiguration(_)
-        | SamplingError::Serialization(_)
-        | SamplingError::IdleTimeout { .. } => true,
+        | SamplingError::Serialization(_) => true,
         SamplingError::NativeTransport { retryable, .. } => !retryable,
         SamplingError::Api {
             status, message, ..
@@ -75,6 +178,7 @@ fn classify_sampling_error(err: SamplingError) -> CompactFailure {
         SamplingError::Http(_)
         | SamplingError::EventStreamError(_)
         | SamplingError::StreamError { .. }
+        | SamplingError::IdleTimeout { .. }
         | SamplingError::EmptyResponse { .. }
         | SamplingError::DoomLoopDetected { .. } => false,
     };
@@ -100,6 +204,24 @@ fn classify_response_event_error(code: Option<&str>, message: &str) -> CompactFa
         Some(c) => format!("compact failed: {c}: {message}"),
         None => format!("compact failed: {message}"),
     });
+    // Context text can contain broad phrases such as "limit reached". It is a
+    // deterministic payload-size failure, not an account quota signal, and
+    // must reach the compaction input ladder before quota classification.
+    if is_context_length_error(message) {
+        return CompactFailure::Deterministic(acp_err);
+    }
+    let quota_exhausted = xai_grok_sampling_types::is_quota_exhausted_message(message);
+    if matches!(code, Some("429")) || quota_exhausted {
+        return CompactFailure::Failover {
+            error: acp_err,
+            reason: if quota_exhausted {
+                crate::fallback::FailoverReason::QuotaExhausted
+            } else {
+                crate::fallback::FailoverReason::RateLimited
+            },
+            retry_after_secs: None,
+        };
+    }
     if matches!(code, Some("invalid_request_error")) || message.contains("invalid_request_error") {
         return CompactFailure::Deterministic(acp_err);
     }
@@ -108,9 +230,6 @@ fn classify_response_event_error(code: Option<&str>, message: &str) -> CompactFa
         && status_code != 408
         && status_code != 429
     {
-        return CompactFailure::Deterministic(acp_err);
-    }
-    if is_context_length_error(message) {
         return CompactFailure::Deterministic(acp_err);
     }
     CompactFailure::Transient(acp_err)
@@ -366,6 +485,28 @@ pub(crate) async fn generate_session_compact(
         crate::util::config::CompactionToolChoice::Auto => ConversationToolChoice::Auto,
         crate::util::config::CompactionToolChoice::None => ConversationToolChoice::None,
     };
+    if sampling_config.transport
+        == xai_grok_sampling_types::InferenceTransport::AppleFoundationModels
+    {
+        let output = generate_native_session_compact(
+            chat_history,
+            tools,
+            hosted_tools,
+            &session_id,
+            sampling_config,
+            idle_timeout,
+            wall_clock_budget_secs,
+            conversation_tool_choice,
+        )
+        .await?;
+        return if output.content.is_empty() {
+            Err(CompactFailure::Transient(
+                acp::Error::internal_error().data("compact failed: model returned empty response"),
+            ))
+        } else {
+            Ok(output)
+        };
+    }
     let output = match sampling_config.api_backend {
         ApiBackend::ChatCompletions => {
             let chat_messages: Vec<ChatRequestMessage> =
@@ -771,6 +912,40 @@ mod classify_tests {
         assert!(!det(StatusCode::SERVICE_UNAVAILABLE));
     }
     #[test]
+    fn sampling_429_distinguishes_quota_from_temporary_rate_limit() {
+        let quota = classify_sampling_error(SamplingError::Api {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "Weekly usage limit reached".into(),
+            model_metadata: None,
+            retry_after_secs: Some(120),
+            should_retry: None,
+        });
+        assert!(matches!(
+            quota,
+            CompactFailure::Failover {
+                reason: crate::fallback::FailoverReason::QuotaExhausted,
+                retry_after_secs: Some(120),
+                ..
+            }
+        ));
+
+        let temporary = classify_sampling_error(SamplingError::Api {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "slow down".into(),
+            model_metadata: None,
+            retry_after_secs: Some(11),
+            should_retry: None,
+        });
+        assert!(matches!(
+            temporary,
+            CompactFailure::Failover {
+                reason: crate::fallback::FailoverReason::RateLimited,
+                retry_after_secs: Some(11),
+                ..
+            }
+        ));
+    }
+    #[test]
     fn sampling_non_api_variants_classify_correctly() {
         assert!(is_det(&classify_sampling_error(SamplingError::Auth(
             "expired".into()
@@ -778,7 +953,7 @@ mod classify_tests {
         assert!(is_det(&classify_sampling_error(
             SamplingError::InvalidConfiguration("missing key")
         )));
-        assert!(is_det(&classify_sampling_error(
+        assert!(!is_det(&classify_sampling_error(
             SamplingError::IdleTimeout { elapsed_secs: 60 }
         )));
         assert!(!is_det(&classify_sampling_error(
@@ -815,6 +990,23 @@ mod classify_tests {
         assert!(!det("503"));
     }
     #[test]
+    fn response_event_429_is_a_route_failover_signal() {
+        assert!(matches!(
+            classify_response_event_error(Some("429"), "slow down"),
+            CompactFailure::Failover {
+                reason: crate::fallback::FailoverReason::RateLimited,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_response_event_error(None, "insufficient_quota: usage exhausted"),
+            CompactFailure::Failover {
+                reason: crate::fallback::FailoverReason::QuotaExhausted,
+                ..
+            }
+        ));
+    }
+    #[test]
     fn response_event_unknown_code_defaults_to_transient() {
         assert!(!is_det(&classify_response_event_error(None, "msg")));
         assert!(!is_det(&classify_response_event_error(
@@ -839,6 +1031,13 @@ mod classify_tests {
             None,
             "The prompt is too long for this model's context window."
         )));
+        assert!(matches!(
+            classify_response_event_error(
+                None,
+                "maximum context length limit reached for this request"
+            ),
+            CompactFailure::Deterministic(_)
+        ));
     }
     #[test]
     fn sampling_api_500_with_context_length_message_is_deterministic() {
@@ -2033,6 +2232,9 @@ mod reasoning_compaction_regression_tests {
             Err(CompactFailure::Deterministic(_)) => {
                 panic!("a stalled stream must be retryable (Transient), not Deterministic")
             }
+            Err(CompactFailure::Failover { .. }) => {
+                panic!("a stalled stream is not a route failover signal")
+            }
             Ok(_) => panic!("a stalled stream must not produce a summary"),
         }
         let _ = shutdown_tx.send(());
@@ -2112,6 +2314,9 @@ mod reasoning_compaction_regression_tests {
             Err(CompactFailure::Deterministic(_)) => {
                 panic!("a stalled stream must be retryable (Transient), not Deterministic")
             }
+            Err(CompactFailure::Failover { .. }) => {
+                panic!("a stalled stream is not a route failover signal")
+            }
             Ok(_) => {
                 panic!(
                     "salvage removed: a completed-but-unterminated stream must error, not return a summary"
@@ -2189,6 +2394,9 @@ mod reasoning_compaction_regression_tests {
             }
             Err(CompactFailure::Deterministic(_)) => {
                 panic!("a stalled stream must be retryable (Transient), not Deterministic")
+            }
+            Err(CompactFailure::Failover { .. }) => {
+                panic!("a stalled stream is not a route failover signal")
             }
             Ok(_) => {
                 panic!("salvage removed: a substantial partial must error, not be returned")

@@ -46,6 +46,29 @@ fn queue_text_falls_back_to_raw_text_without_display_text() {
     );
 }
 
+#[test]
+fn connect_add_credentials_are_redacted_from_queue_and_prompt_history_text() {
+    const SECRET_SENTINEL: &str = "CONNECT_QUEUE_SECRET_SENTINEL_913";
+    let command = format!(
+        "/connect add private-account openai {SECRET_SENTINEL} \
+         https://example.invalid/v1 model-a"
+    );
+    let block = acp::ContentBlock::Text(acp::TextContent::new(command.clone()));
+
+    let queue_text = SessionActor::queue_text_from_blocks(&[block]);
+    assert_eq!(queue_text, "/connect add <credentials redacted>");
+    assert!(!queue_text.contains(SECRET_SENTINEL));
+
+    let history_text = SessionActor::redact_sensitive_prompt_text(&command);
+    assert_eq!(history_text, "/connect add <credentials redacted>");
+    assert!(!history_text.contains(SECRET_SENTINEL));
+    assert_eq!(
+        SessionActor::redact_sensitive_prompt_text("explain /connect add syntax"),
+        "explain /connect add syntax",
+        "ordinary prose must not be redacted"
+    );
+}
+
 fn ids(wire: &[crate::session::prompt_queue::QueueEntryWire]) -> Vec<String> {
     wire.iter().map(|e| e.id.clone()).collect()
 }

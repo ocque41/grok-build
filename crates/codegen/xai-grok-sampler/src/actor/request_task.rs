@@ -468,6 +468,7 @@ async fn run_one_attempt(
             request_id,
             event_tx,
             cancel_token,
+            Some(idle_timeout),
             captured,
             None,
             output_observed,
@@ -487,6 +488,7 @@ async fn run_one_attempt(
                 request_id,
                 event_tx,
                 cancel_token,
+                None,
                 captured,
                 None,
                 output_observed,
@@ -511,6 +513,7 @@ async fn run_one_attempt(
                 request_id,
                 event_tx,
                 cancel_token,
+                None,
                 captured,
                 doom_check,
                 output_observed,
@@ -529,6 +532,7 @@ async fn run_one_attempt(
                 request_id,
                 event_tx,
                 cancel_token,
+                None,
                 captured,
                 None,
                 output_observed,
@@ -578,6 +582,7 @@ async fn drive_l2(
     request_id: RequestId,
     event_tx: &mpsc::UnboundedSender<SamplingEvent>,
     cancel_token: &CancellationToken,
+    progress_idle_timeout: Option<Duration>,
     captured: ErrorCell,
     doom_check: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
     output_observed: Arc<AtomicBool>,
@@ -588,6 +593,20 @@ async fn drive_l2(
             biased;
             _ = cancel_token.cancelled() => {
                 return AttemptOutcome::Cancelled;
+            }
+            _ = async {
+                if let Some(timeout) = progress_idle_timeout {
+                    tokio::time::sleep(timeout).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                return AttemptOutcome::Failed {
+                    error: SamplingError::IdleTimeout {
+                        elapsed_secs: progress_idle_timeout
+                            .map_or(0, |timeout| timeout.as_secs()),
+                    },
+                };
             }
             next = l2.next() => match next {
                 Some(SamplingEvent::Completed { response, metrics, .. }) => {
@@ -836,6 +855,34 @@ fn send_completion(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[tokio::test(start_paused = true)]
+    async fn native_l2_stream_stall_honors_progress_idle_timeout() {
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let cancel_token = CancellationToken::new();
+        let captured = Arc::new(Mutex::new(None));
+        let output_observed = Arc::new(AtomicBool::new(false));
+        let outcome = drive_l2(
+            stream::pending(),
+            RequestId::random(),
+            &event_tx,
+            &cancel_token,
+            Some(Duration::from_secs(5)),
+            captured,
+            None,
+            output_observed,
+        );
+        tokio::pin!(outcome);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+
+        assert!(matches!(
+            outcome.await,
+            AttemptOutcome::Failed {
+                error: SamplingError::IdleTimeout { elapsed_secs: 5 }
+            }
+        ));
+    }
 
     #[test]
     fn synthesize_idle_timeout_extracts_elapsed_secs() {

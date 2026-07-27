@@ -42,7 +42,9 @@ pub fn management_items() -> Vec<ArgItem> {
             match_text: "add provider custom openai compatible endpoint base url".to_owned(),
             insert_text: "add custom-account openai_compatible API_KEY https://example.com/v1"
                 .to_owned(),
-            description: "Edit the provider ID, key, and base URL before submitting".to_owned(),
+            description:
+                "Edit provider, key, and URL; append a model list if `/models` is unavailable"
+                    .to_owned(),
         },
         ArgItem {
             display: "Add local Ollama account".to_owned(),
@@ -72,21 +74,28 @@ pub fn management_items() -> Vec<ArgItem> {
             .map(|route| route.route_id())
             .collect::<std::collections::HashSet<_>>();
         for account in manager.accounts() {
-            let model_count = if account.model_allowlist.is_empty() {
-                account.discovered_models.len()
-            } else {
-                account.model_allowlist.len()
-            };
+            let discovered_count = account.discovered_models.len();
+            let model_count = account.usable_model_count();
             let state = if account.enabled {
                 "enabled"
             } else {
                 "disabled"
             };
+            let route_state = if account.enabled && model_count == 0 {
+                format!("{discovered_count} discovered · WARNING: enabled with 0 usable routes")
+            } else {
+                format!("{discovered_count} discovered · {model_count} usable model route(s)")
+            };
             items.push(ArgItem {
                 display: format!(
-                    "{} {}",
+                    "{} {}{}",
                     if account.enabled { "Disable" } else { "Enable" },
-                    account.name
+                    account.name,
+                    if account.enabled && model_count == 0 {
+                        " · no routes"
+                    } else {
+                        ""
+                    }
                 ),
                 match_text: format!(
                     "{} {} {} {} {} models",
@@ -102,10 +111,10 @@ pub fn management_items() -> Vec<ArgItem> {
                     account.name
                 ),
                 description: format!(
-                    "{} · {} · {} model route(s)",
+                    "{} · {} · {}",
                     account.provider.display_name(),
                     state,
-                    model_count
+                    route_state
                 ),
             });
             items.push(ArgItem {
@@ -116,6 +125,19 @@ pub fn management_items() -> Vec<ArgItem> {
                     .to_owned(),
             });
             items.push(ArgItem {
+                display: format!("Set explicit models · {}", account.name),
+                match_text: format!("models allowlist explicit custom routes {}", account.name),
+                insert_text: format!("models {} ", account.name),
+                description:
+                    "Use a comma-separated list; useful when the provider has no `/models` endpoint"
+                        .to_owned(),
+            });
+            let pruned_routes = snapshot
+                .fallback_chain
+                .iter()
+                .filter(|route| route.account_id == account.id)
+                .count();
+            items.push(ArgItem {
                 display: format!("Remove {}", account.name),
                 match_text: format!(
                     "remove delete {} {}",
@@ -123,7 +145,9 @@ pub fn management_items() -> Vec<ArgItem> {
                     account.provider.display_name()
                 ),
                 insert_text: format!("remove {}", account.name),
-                description: "Remove the account and its saved routes".to_owned(),
+                description: format!(
+                    "Remove the account and prune {pruned_routes} fallback route(s)"
+                ),
             });
         }
         for route in manager.all_model_routes() {
@@ -184,7 +208,7 @@ impl SlashCommand for ConnectCommand {
     }
 
     fn usage(&self) -> &str {
-        "/connect [list|add <name> <provider> <key>|remove <name>|enable <name>|disable <name>|order <name> <position>|status]"
+        "/connect [list|add <name> <provider> <key> [base-url] [model-a,model-b]|remove <name>|enable <name>|disable <name>|order <name> <position>|status|refresh <name>|models <name> [model-a,model-b]|fallback <add|remove|up|down|clear> [route-id]]"
     }
 
     fn takes_args(&self) -> bool {
@@ -222,5 +246,18 @@ mod tests {
             ConnectCommand.run(&mut ctx, "list"),
             CommandResult::PassThrough(text) if text == "/connect list"
         ));
+    }
+
+    #[test]
+    fn usage_includes_model_refresh_and_fallback_management() {
+        let usage = ConnectCommand.usage();
+        for operation in ["refresh <name>", "models <name>", "fallback <add"] {
+            assert!(
+                usage.contains(operation),
+                "usage must advertise {operation}"
+            );
+        }
+        assert!(usage.contains("[base-url] [model-a,model-b]"));
+        assert!(!usage.contains("[model]"));
     }
 }

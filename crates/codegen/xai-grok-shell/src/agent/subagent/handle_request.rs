@@ -1419,7 +1419,11 @@ pub(crate) async fn handle_subagent_request(
         Some(std::mem::replace(&mut request.result_tx, dummy_tx))
     };
     let wait_outcome = {
-        let fut = await_subagent_turn_or_cancellation(prompt_rx, cancel_token.clone());
+        let fut = await_subagent_turn_or_cancellation(
+            prompt_rx,
+            cancel_token.clone(),
+            start.elapsed(),
+        );
         tokio::pin!(fut);
         if !request.run_in_background {
             /// How the bounded foreground wait ended.
@@ -1455,7 +1459,10 @@ pub(crate) async fn handle_subagent_request(
             };
             match first {
                 ForegroundWait::Done(outcome) => {
-                    if matches!(outcome, SubagentWaitOutcome::Cancelled) {
+                    if matches!(
+                        outcome,
+                        SubagentWaitOutcome::Cancelled | SubagentWaitOutcome::RuntimeLimit
+                    ) {
                         parent_wait_guard.take();
                     }
                     outcome
@@ -1510,6 +1517,26 @@ pub(crate) async fn handle_subagent_request(
     let mut turn_token_totals: Option<(u64, u64, u64)> = None;
     let mut cancellation_may_hide_usage = false;
     let mut result = match wait_outcome {
+        SubagentWaitOutcome::RuntimeLimit => {
+            let (tool_calls, turns) = signals_snapshot_counts(&child_handle).await;
+            cancellation_may_hide_usage = turns > 0 || tool_calls > 0;
+            SubagentResult {
+                success: false,
+                cancelled: true,
+                error: Some(
+                    "Subagent exceeded the hard runtime limit of 30 minutes".to_string(),
+                ),
+                subagent_id: request.id.clone(),
+                child_session_id: child_session_id.0.to_string(),
+                tool_calls,
+                turns,
+                duration_ms,
+                worktree_path: worktree_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                ..Default::default()
+            }
+        }
         SubagentWaitOutcome::Cancelled => {
             let (tool_calls, turns) = signals_snapshot_counts(&child_handle).await;
             cancellation_may_hide_usage = turns > 0 || tool_calls > 0;
